@@ -532,7 +532,13 @@ class StructureBoard {
 
                 Plugin._refreshPlugins();
 
-                const newScripts = document.body.querySelectorAll('script:not([type="application/json"])');
+                // jQuery already ran the classic scripts - in document order - when the
+                // markup was appended above. Running them again would initialize the
+                // site's javascript twice, so only take care of what jQuery skips
+                // (e.g., module scripts).
+                const newScripts = [
+                    ...document.body.querySelectorAll('script:not([type="application/json"])')
+                ].filter(script => !StructureBoard._isClassicScript(script));
 
                 that._processNewScripts(newScripts, oldScripts);
 
@@ -706,6 +712,13 @@ class StructureBoard {
         // hide elements
         this.ui.container.hide();
 
+        // A full-width board switches the address bar to the structure endpoint
+        // (see _makeFullWidth). Closing the board has to undo that, or a reload
+        // would bring the full-width board back.
+        if (StructureBoard._isStructureUrl()) {
+            history.replaceState({}, '', CMS.config.settings.edit);
+        }
+
         // this is sometimes required for user-side scripts to
         // render dynamic elements on the page correctly.
         // e.g. you have a parallax script that calculates position
@@ -716,6 +729,29 @@ class StructureBoard {
         // to recalculate whatever is required there
         // istanbul ignore catch
         triggerWindowResize();
+    }
+
+    /**
+     * Checks if the address bar currently points to the structure endpoint.
+     *
+     * @method _isStructureUrl
+     * @private
+     * @static
+     * @returns {Boolean}
+     */
+    static _isStructureUrl() {
+        const { structure, edit } = CMS.config.settings;
+
+        if (!structure || !edit) {
+            return false;
+        }
+        const win = Helpers._getWindow();
+
+        try {
+            return new URL(structure, win.location.href).pathname === win.location.pathname;
+        } catch {
+            return false;
+        }
     }
 
     /**
@@ -1682,6 +1718,18 @@ class StructureBoard {
                 script.remove();
             }
         });
+    }
+
+    /**
+     * Checks if a script is a classic (non-module) javascript, i.e. one that jQuery
+     * executes itself when markup containing it is inserted into the document.
+     *
+     * @param {HTMLScriptElement} script
+     * @returns {boolean}
+     * @private
+     */
+    static _isClassicScript(script) {
+        return /^$|\/(?:java|ecma)script/i.test(script.type || '');
     }
 
     /**
