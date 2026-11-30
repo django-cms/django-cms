@@ -2520,6 +2520,29 @@ describe('CMS.StructureBoard', function() {
         });
     });
 
+    describe('_holdBackCrossOriginScripts', () => {
+        it('holds back cross-origin classic scripts only', () => {
+            const markup = $(`
+                <script class="top" src="https://cdn.example.com/top.js"></script>
+                <div>
+                    <script class="typed" type="text/javascript" src="https://cdn.example.com/typed.js"></script>
+                    <script class="module" type="module" src="https://cdn.example.com/module.js"></script>
+                    <script class="local" src="/static/local.js"></script>
+                    <script class="inline">window.__neverInserted = true;</script>
+                </div>
+            `);
+            const heldBack = StructureBoard._holdBackCrossOriginScripts(markup, $('<title>none</title>'));
+            const type = cls => markup.find(`.${cls}`).addBack(`.${cls}`).attr('type');
+
+            expect([...heldBack.values()]).toEqual([null, 'text/javascript']);
+            expect(type('top')).toEqual('text/cms-held-back');
+            expect(type('typed')).toEqual('text/cms-held-back');
+            expect(type('module')).toEqual('module');
+            expect(type('local')).not.toBeDefined();
+            expect(type('inline')).not.toBeDefined();
+        });
+    });
+
     describe('_hideBoard', () => {
         let board;
         const initialUrl = window.location.href;

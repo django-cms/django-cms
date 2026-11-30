@@ -111,4 +111,44 @@ test.describe('structure board and the address bar', () => {
     }))).toEqual({ inline: 1, external: 1, module: 1, ready: 1 });
     expect(errors).toEqual([]);
   });
+
+  test('closing a board loaded full-width waits for cross-origin scripts', async ({ page }) => {
+    const editUrl = page.url();
+    const cdn = 'http://cdn.cms-test.invalid/library.js';
+    const scripts = `
+      <script src="${cdn}"></script>
+      <script type="text/javascript" src="${cdn}?typed"></script>`;
+    const library = `
+      window.__cdn = (window.__cdn || 0) + 1;
+      document.addEventListener('DOMContentLoaded', () => {
+        window.__cdnReady = (window.__cdnReady || 0) + 1;
+      });`;
+
+    await page.route(url => url.hostname === 'cdn.cms-test.invalid', async route => {
+      // a CDN is never as fast as the local test server
+      await new Promise(resolve => setTimeout(resolve, 300));
+      await route.fulfill({ contentType: 'application/javascript', body: library });
+    });
+    await page.route(url => url.pathname.includes('/edit/'), async route => {
+      const response = await route.fetch();
+      const body = (await response.text())
+        .replace('</head>', `<script src="${cdn}?head"></script></head>`)
+        .replace('</body>', `${scripts}</body>`);
+
+      await route.fulfill({ response, body });
+    });
+
+    await page.goto(editUrl.replace('/edit/', '/structure/'));
+    await page.waitForSelector('.cms-ready');
+    await page.click(switcher);
+    await expect(page.locator('.cms-structure')).toBeHidden();
+
+    // every script ran once and was there in time for the refresh events
+    await expect.poll(() => page.evaluate(() => window.__cdnReady)).toBe(3);
+    await page.waitForLoadState('networkidle');
+    expect(await page.evaluate(() => ({ runs: window.__cdn, ready: window.__cdnReady })))
+      .toEqual({ runs: 3, ready: 3 });
+    expect(await page.locator('script[type="text/cms-held-back"]').count()).toBe(0);
+    expect(errors).toEqual([]);
+  });
 });
