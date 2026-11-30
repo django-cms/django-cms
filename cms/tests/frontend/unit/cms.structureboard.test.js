@@ -2488,6 +2488,9 @@ describe('CMS.StructureBoard', function() {
                 const [scripts] = board._processNewScripts.calls.mostRecent().args;
 
                 expect(scripts.map(script => script.type)).toEqual(['module']);
+                // ... while jQuery did run them once on insertion
+                expect(window.__classicRuns).toEqual(1);
+                expect(window.__typedRuns).toEqual(1);
 
                 $('.new-content').remove();
                 delete window.__classicRuns;
