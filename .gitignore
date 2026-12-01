@@ -60,3 +60,4 @@ _*.md
 
 # Transifex CLI binary
 /tx
+/_docs

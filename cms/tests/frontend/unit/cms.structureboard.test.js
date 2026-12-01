@@ -2344,6 +2344,130 @@ describe('CMS.StructureBoard', function() {
                 done();
             });
         });
+
+        it('does not run the scripts jQuery already executed a second time', done => {
+            response = `
+                <html>
+                    <head>
+                        <title>i am a new title</title>
+                    </head>
+                    <body>
+                        <p class="new-content">New body content yay</p>
+                        <script class="new-content">window.__classicRuns = (window.__classicRuns || 0) + 1;</script>
+                        <script class="new-content" type="text/javascript">window.__typedRuns = 1;</script>
+                        <script class="new-content" type="module">window.__moduleRuns = 1;</script>
+                    </body>
+                </html>
+            `;
+            CMS._instances = [];
+            CMS._plugins = [];
+            spyOn(board, '_processNewScripts');
+
+            board._loadContent().then(() => {
+                const [scripts] = board._processNewScripts.calls.mostRecent().args;
+
+                expect(scripts.map(script => script.type)).toEqual(['module']);
+                // ... while jQuery did run them once on insertion
+                expect(window.__classicRuns).toEqual(1);
+                expect(window.__typedRuns).toEqual(1);
+
+                $('.new-content').remove();
+                delete window.__classicRuns;
+                delete window.__typedRuns;
+                done();
+            });
+        });
+    });
+
+    describe('_isClassicScript', () => {
+        const script = type => {
+            const el = document.createElement('script');
+
+            if (type !== undefined) {
+                el.setAttribute('type', type);
+            }
+            return el;
+        };
+
+        it('recognizes the scripts jQuery executes on insertion', () => {
+            expect(StructureBoard._isClassicScript(script())).toBe(true);
+            expect(StructureBoard._isClassicScript(script('text/javascript'))).toBe(true);
+            expect(StructureBoard._isClassicScript(script('application/ecmascript'))).toBe(true);
+        });
+
+        it('rejects everything else', () => {
+            expect(StructureBoard._isClassicScript(script('module'))).toBe(false);
+            expect(StructureBoard._isClassicScript(script('importmap'))).toBe(false);
+            expect(StructureBoard._isClassicScript(script('text/cms-template'))).toBe(false);
+        });
+    });
+
+    describe('_holdBackCrossOriginScripts', () => {
+        it('holds back cross-origin classic scripts only', () => {
+            const markup = $(`
+                <script class="top" src="https://cdn.example.com/top.js"></script>
+                <div>
+                    <script class="typed" type="text/javascript" src="https://cdn.example.com/typed.js"></script>
+                    <script class="module" type="module" src="https://cdn.example.com/module.js"></script>
+                    <script class="local" src="/static/local.js"></script>
+                    <script class="inline">window.__neverInserted = true;</script>
+                </div>
+            `);
+            const heldBack = StructureBoard._holdBackCrossOriginScripts(markup, $('<title>none</title>'));
+            const type = cls => markup.find(`.${cls}`).addBack(`.${cls}`).attr('type');
+
+            expect([...heldBack.values()]).toEqual([null, 'text/javascript']);
+            expect(type('top')).toEqual('text/cms-held-back');
+            expect(type('typed')).toEqual('text/cms-held-back');
+            expect(type('module')).toEqual('module');
+            expect(type('local')).not.toBeDefined();
+            expect(type('inline')).not.toBeDefined();
+        });
+    });
+
+    describe('_hideBoard', () => {
+        let board;
+        const initialUrl = window.location.href;
+
+        beforeEach(() => {
+            board = new StructureBoard();
+            board.ui.container = $('<div></div>');
+            CMS.config = {
+                settings: {
+                    mode: 'structure',
+                    edit: '/admin/cms/placeholder/object/1/edit/2/',
+                    structure: '/admin/cms/placeholder/object/1/structure/2/'
+                }
+            };
+        });
+        afterEach(() => {
+            history.replaceState({}, '', initialUrl);
+        });
+
+        it('restores the edit url when the address bar shows the structure url', () => {
+            history.replaceState({}, '', CMS.config.settings.structure);
+            board._hideBoard();
+            expect(window.location.pathname).toEqual(CMS.config.settings.edit);
+        });
+
+        it('restores the edit url regardless of the query string', () => {
+            history.replaceState({}, '', CMS.config.settings.structure + '?language=en');
+            board._hideBoard();
+            expect(window.location.pathname).toEqual(CMS.config.settings.edit);
+        });
+
+        it('leaves any other url untouched', () => {
+            history.replaceState({}, '', '/some/page/?toolbar_on');
+            board._hideBoard();
+            expect(window.location.pathname + window.location.search).toEqual('/some/page/?toolbar_on');
+        });
+
+        it('leaves the url untouched if the endpoints are not configured', () => {
+            CMS.config.settings = { mode: 'structure' };
+            history.replaceState({}, '', '/admin/cms/placeholder/object/1/structure/2/');
+            board._hideBoard();
+            expect(window.location.pathname).toEqual('/admin/cms/placeholder/object/1/structure/2/');
+        });
     });
 
     describe('_loadStructure', () => {
