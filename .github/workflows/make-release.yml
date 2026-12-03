@@ -13,21 +13,27 @@ on:
 
 jobs:
   make-release:
-    if: github.actor == 'marksweb' || github.actor == 'fsbraun'
+    # Required repository variable: a JSON array of release managers' logins.
+    # Use a variable rather than a secret so it can be checked before the job runs.
+    # Check the parsed type: contains() also accepts strings as substring searches.
+    if: >-
+      startsWith(toJSON(fromJSON(vars.RELEASE_MANAGERS || '[]')), '[') &&
+      contains(fromJSON(vars.RELEASE_MANAGERS || '[]'), github.actor)
     runs-on: ubuntu-latest
     steps:
       - name: Check out
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           # The changelog is generated from the commits between the previous
           # tag and HEAD. The default shallow checkout has no such history and
           # silently produces an empty changelog.
           fetch-depth: 0
           fetch-tags: true
-      - name: Set up Python ${{ matrix.python-version }}
-        uses: actions/setup-python@v7
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
       - name: Start building version ${{ inputs.version }}
         env:
           BUILD_BRANCH: release/build
+          RELEASE_VERSION: ${{ inputs.version }}
           TX_TOKEN: ${{ secrets.TX_TOKEN }}
-        run: ./scripts/make-release ${{ inputs.version }} ${GITHUB_REF}
+        run: ./scripts/make-release "$RELEASE_VERSION" "$GITHUB_REF"

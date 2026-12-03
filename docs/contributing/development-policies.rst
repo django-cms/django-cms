@@ -85,6 +85,9 @@ Example of retrospective approach.
 Release management is managed on `Discord <https://discord-tech-committee-channel.django-cms.org>`_ in the #technical-committee channel.
 For questions regarding the release process please join the channel and reach out. We're happy to help.
 
+The **Create a django CMS release** GitHub Actions workflow requires setting the Actions repository variable ``RELEASE_MANAGERS``
+to a JSON array of GitHub logins, for example ``["githubuser1", "githubuser2", "githubuser3"]``.
+
 Long-Term Support Release
 ===========================
 
