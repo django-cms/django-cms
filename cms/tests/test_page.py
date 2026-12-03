@@ -1,16 +1,21 @@
 import datetime
 import functools
 import os.path
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeoutError
+from io import StringIO
+from threading import Event
 from unittest import skipIf
 
 from django.conf import settings
 from django.contrib.auth import get_user_model
 from django.contrib.sites.models import Site
+from django.core import management
 from django.core.cache import cache
 from django.core.exceptions import ValidationError
-from django.db import models
+from django.db import close_old_connections, connection, models, transaction
 from django.db.utils import IntegrityError
 from django.http import HttpResponse, HttpResponseNotFound
+from django.test import TransactionTestCase, override_settings, skipUnlessDBFeature
 from django.urls import reverse
 from django.utils.timezone import now as tz_now
 from django.utils.translation import override as force_language
@@ -20,6 +25,7 @@ from cms.api import add_plugin, create_page, create_page_content
 from cms.cache.page import get_page_cache
 from cms.forms.validators import validate_url_uniqueness
 from cms.models import Page, PageContent
+from cms.models.pagemodel import _lock_homepage_site
 from cms.models.placeholdermodel import Placeholder
 from cms.models.pluginmodel import CMSPlugin
 from cms.sitemaps import CMSSitemap
@@ -33,6 +39,156 @@ from cms.utils.page import (
 
 def _get_current_site():
     return Site.objects.get_current()
+
+
+class HomepageConcurrencyTests(TransactionTestCase):
+    @skipUnlessDBFeature("has_select_for_no_key_update", "has_select_for_update_nowait")
+    def test_site_copy_waits_for_site_lock_before_locking_roots(self):
+        source = Site.objects.get_current()
+        destination = Site.objects.create(domain="copy.example", name="Copy destination")
+        user = get_user_model().objects.create(**{get_user_model().USERNAME_FIELD: "site-copier"})
+        source_home = create_page("Source", "nav_playground.html", "en", site=source)
+        source_home.set_as_homepage()
+        languages = [{"code": "en", "name": "English"}]
+        site_lock_attempted = Event()
+
+        def copy_site():
+            close_old_connections()
+            try:
+
+                def mark_site_lock(execute, sql, params, many, context):
+                    if "django_site" in sql and "FOR NO KEY UPDATE" in sql:
+                        site_lock_attempted.set()
+                    return execute(sql, params, many, context)
+
+                with connection.execute_wrapper(mark_site_lock), transaction.atomic():
+                    with connection.cursor() as cursor:
+                        cursor.execute("SET LOCAL lock_timeout = '5s'")
+                    management.call_command(
+                        "cms",
+                        "copy",
+                        "site",
+                        from_site=str(source.pk),
+                        to_site=str(destination.pk),
+                        userid=user.pk,
+                        stdout=StringIO(),
+                    )
+            finally:
+                connection.close()
+
+        with override_settings(CMS_LANGUAGES={source.pk: languages, destination.pk: languages}):
+            destination_root = create_page("Existing", "nav_playground.html", "en", site=destination)
+            with ThreadPoolExecutor(max_workers=1) as executor:
+                with transaction.atomic():
+                    _lock_homepage_site(destination.pk)
+                    result = executor.submit(copy_site)
+                    self.assertTrue(site_lock_attempted.wait(10))
+                    # A copy waiting for the site must not hold the root that
+                    # a concurrent homepage selection would need next.
+                    Page.objects.select_for_update(nowait=True).get(pk=destination_root.pk)
+                result.result(timeout=10)
+
+        self.assertEqual(Page.objects.get_home(destination).get_title("en"), "Source")
+        self.assertEqual(Page.objects.on_site(destination).count(), 2)
+
+    @skipUnlessDBFeature("has_select_for_no_key_update")
+    def test_homepage_site_lock_allows_child_creation_to_commit(self):
+        site = Site.objects.get_current()
+        parent = create_page("Parent", "nav_playground.html", "en", site=site)
+
+        def create_child():
+            close_old_connections()
+            try:
+                with transaction.atomic():
+                    with connection.cursor() as cursor:
+                        cursor.execute("SET LOCAL lock_timeout = '2s'")
+                    child = create_page(
+                        "Child",
+                        "nav_playground.html",
+                        "en",
+                        site=site,
+                        parent=Page.objects.get(pk=parent.pk),
+                    )
+                return child.pk
+            finally:
+                connection.close()
+
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            with transaction.atomic():
+                _lock_homepage_site(site.pk)
+                # Child creation must commit while homepage selection holds
+                # the site lock. Otherwise it can keep a tree root locked
+                # while waiting for the site FK check, causing a deadlock
+                # when homepage selection tries to lock that root.
+                child_pk = executor.submit(create_child).result(timeout=10)
+
+        self.assertEqual(Page.objects.get(pk=child_pk).parent_id, parent.pk)
+        self.assertEqual(parent.reload().numchild, 1)
+
+    @skipUnlessDBFeature("has_select_for_no_key_update")
+    def test_homepage_selection_waits_for_current_selection_to_commit(self):
+        site = Site.objects.create(domain="homepage-race.example", name="Homepage race")
+        # Disjoint languages avoid PageUrl's uniqueness constraint masking
+        # duplicate homepages. Neither page starts as the homepage.
+        with override_settings(
+            CMS_LANGUAGES={
+                site.pk: [
+                    {"code": "en", "name": "English"},
+                    {"code": "de", "name": "German"},
+                ]
+            }
+        ):
+            first = create_page("First", "nav_playground.html", "en", site=site)
+            second = create_page("Second", "nav_playground.html", "de", site=site)
+
+        first_selected = Event()
+        release_first = Event()
+        second_started = Event()
+
+        def select_first():
+            close_old_connections()
+            try:
+                with transaction.atomic():
+                    _lock_homepage_site(site.pk)
+                    Page.objects.get(pk=first.pk).set_as_homepage()
+                    first_selected.set()
+                    if not release_first.wait(10):
+                        raise TimeoutError("First homepage transaction was not released")
+            finally:
+                connection.close()
+
+        def select_second():
+            close_old_connections()
+            try:
+                page = Page.objects.get(pk=second.pk)
+
+                def mark_started(execute, sql, params, many, context):
+                    second_started.set()
+                    return execute(sql, params, many, context)
+
+                with connection.execute_wrapper(mark_started), transaction.atomic():
+                    page.set_as_homepage()
+            finally:
+                connection.close()
+
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            first_result = executor.submit(select_first)
+            try:
+                self.assertTrue(first_selected.wait(10))
+                second_result = executor.submit(select_second)
+                self.assertTrue(second_started.wait(10))
+                # The second selection must wait even though its page belongs
+                # to a different tree and has no overlapping language URLs.
+                with self.assertRaises(FutureTimeoutError):
+                    second_result.result(timeout=1)
+            finally:
+                release_first.set()
+            first_result.result(timeout=10)
+            second_result.result(timeout=10)
+
+        self.assertEqual(list(Page.objects.filter(site=site, is_home=True)), [second])
+        self.assertEqual(first.reload().get_path("en"), "first")
+        self.assertEqual(second.reload().get_path("de"), "")
 
 
 class PageMigrationTestCase(CMSTestCase):
