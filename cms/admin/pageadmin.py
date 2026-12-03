@@ -348,7 +348,10 @@ class PageAdmin(PageDeleteMessageMixin, admin.ModelAdmin):
 
         _lock_homepage_site(page.site_id)
         # Another homepage selection may have committed while we waited.
-        page.refresh_from_db()
+        try:
+            page.refresh_from_db()
+        except self.model.DoesNotExist:
+            raise self._get_404_exception(object_id)
 
         if not self.has_change_permission(request, page):
             raise PermissionDenied("You do not have permission to set 'home'.")

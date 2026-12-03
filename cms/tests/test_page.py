@@ -2,12 +2,14 @@ import datetime
 import functools
 import os.path
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeoutError
+from io import StringIO
 from threading import Event
 from unittest import skipIf
 
 from django.conf import settings
 from django.contrib.auth import get_user_model
 from django.contrib.sites.models import Site
+from django.core import management
 from django.core.cache import cache
 from django.core.exceptions import ValidationError
 from django.db import close_old_connections, connection, models, transaction
@@ -40,6 +42,55 @@ def _get_current_site():
 
 
 class HomepageConcurrencyTests(TransactionTestCase):
+    @skipUnlessDBFeature("has_select_for_no_key_update", "has_select_for_update_nowait")
+    def test_site_copy_waits_for_site_lock_before_locking_roots(self):
+        source = Site.objects.get_current()
+        destination = Site.objects.create(domain="copy.example", name="Copy destination")
+        user = get_user_model().objects.create(**{get_user_model().USERNAME_FIELD: "site-copier"})
+        source_home = create_page("Source", "nav_playground.html", "en", site=source)
+        source_home.set_as_homepage()
+        languages = [{"code": "en", "name": "English"}]
+        site_lock_attempted = Event()
+
+        def copy_site():
+            close_old_connections()
+            try:
+
+                def mark_site_lock(execute, sql, params, many, context):
+                    if "django_site" in sql and "FOR NO KEY UPDATE" in sql:
+                        site_lock_attempted.set()
+                    return execute(sql, params, many, context)
+
+                with connection.execute_wrapper(mark_site_lock), transaction.atomic():
+                    with connection.cursor() as cursor:
+                        cursor.execute("SET LOCAL lock_timeout = '5s'")
+                    management.call_command(
+                        "cms",
+                        "copy",
+                        "site",
+                        from_site=str(source.pk),
+                        to_site=str(destination.pk),
+                        userid=user.pk,
+                        stdout=StringIO(),
+                    )
+            finally:
+                connection.close()
+
+        with override_settings(CMS_LANGUAGES={source.pk: languages, destination.pk: languages}):
+            destination_root = create_page("Existing", "nav_playground.html", "en", site=destination)
+            with ThreadPoolExecutor(max_workers=1) as executor:
+                with transaction.atomic():
+                    _lock_homepage_site(destination.pk)
+                    result = executor.submit(copy_site)
+                    self.assertTrue(site_lock_attempted.wait(10))
+                    # A copy waiting for the site must not hold the root that
+                    # a concurrent homepage selection would need next.
+                    Page.objects.select_for_update(nowait=True).get(pk=destination_root.pk)
+                result.result(timeout=10)
+
+        self.assertEqual(Page.objects.get_home(destination).get_title("en"), "Source")
+        self.assertEqual(Page.objects.on_site(destination).count(), 2)
+
     @skipUnlessDBFeature("has_select_for_no_key_update")
     def test_homepage_site_lock_allows_child_creation_to_commit(self):
         site = Site.objects.get_current()

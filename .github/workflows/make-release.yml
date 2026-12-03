@@ -13,9 +13,12 @@ on:
 
 jobs:
   make-release:
-    # Optional repository variable: a JSON array of release managers' logins.
+    # Required repository variable: a JSON array of release managers' logins.
     # Use a variable rather than a secret so it can be checked before the job runs.
-    if: contains(fromJSON(vars.RELEASE_MANAGERS || '[]'), github.actor)
+    # Check the parsed type: contains() also accepts strings as substring searches.
+    if: >-
+      startsWith(toJSON(fromJSON(vars.RELEASE_MANAGERS || '[]')), '[') &&
+      contains(fromJSON(vars.RELEASE_MANAGERS || '[]'), github.actor)
     runs-on: ubuntu-latest
     steps:
       - name: Check out
