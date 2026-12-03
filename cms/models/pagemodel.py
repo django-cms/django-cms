@@ -49,6 +49,13 @@ def _clear_permission_cache_on_tree_change():
     transaction.on_commit(clear_permission_cache)
 
 
+def _lock_homepage_site(site_id):
+    # A site row exists even when there is no homepage. Lock it before reading
+    # the current home, including in the admin's permission check.
+    assert connection.in_atomic_block, "_lock_homepage_site requires an active transaction"
+    Site.objects.select_for_update().get(pk=site_id)
+
+
 def _lock_tree_roots(*pages):
     # Serializes concurrent URL path updates by taking a row-level lock on the
     # tree root(s) of the given pages, which prevents deadlocks on cms_pageurl.
@@ -264,12 +271,15 @@ class Page(MP_Node):
     def has_valid_url(self, language):
         return self.urls.filter(language=language, path__isnull=False).exists()
 
+    @transaction.atomic
     def set_as_homepage(self, user=None):
         """
         Sets the given page as the homepage.
         Updates the url paths for all affected pages.
-        Returns the old home page (if any).
+        Returns the new and old homepage trees.
         """
+        _lock_homepage_site(self.site_id)
+
         if user:
             changed_by = get_clean_username(user)
         else:

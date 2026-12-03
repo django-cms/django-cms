@@ -63,7 +63,7 @@ from cms.models import (
     PageUrl,
     Placeholder,
 )
-from cms.models.pagemodel import AdminCacheDict
+from cms.models.pagemodel import AdminCacheDict, _lock_homepage_site
 from cms.operations.helpers import (
     send_post_page_operation,
     send_pre_page_operation,
@@ -345,6 +345,10 @@ class PageAdmin(PageDeleteMessageMixin, admin.ModelAdmin):
 
         if page is None:
             raise self._get_404_exception(object_id)
+
+        _lock_homepage_site(page.site_id)
+        # Another homepage selection may have committed while we waited.
+        page.refresh_from_db()
 
         if not self.has_change_permission(request, page):
             raise PermissionDenied("You do not have permission to set 'home'.")

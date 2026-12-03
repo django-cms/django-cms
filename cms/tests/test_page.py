@@ -1,6 +1,8 @@
 import datetime
 import functools
 import os.path
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeoutError
+from threading import Event
 from unittest import skipIf
 
 from django.conf import settings
@@ -8,9 +10,10 @@ from django.contrib.auth import get_user_model
 from django.contrib.sites.models import Site
 from django.core.cache import cache
 from django.core.exceptions import ValidationError
-from django.db import models
+from django.db import close_old_connections, connection, models, transaction
 from django.db.utils import IntegrityError
 from django.http import HttpResponse, HttpResponseNotFound
+from django.test import TransactionTestCase, override_settings, skipUnlessDBFeature
 from django.urls import reverse
 from django.utils.timezone import now as tz_now
 from django.utils.translation import override as force_language
@@ -33,6 +36,73 @@ from cms.utils.page import (
 
 def _get_current_site():
     return Site.objects.get_current()
+
+
+class HomepageConcurrencyTests(TransactionTestCase):
+    @skipUnlessDBFeature("has_select_for_update")
+    def test_homepage_selection_waits_for_current_selection_to_commit(self):
+        site = Site.objects.create(domain="homepage-race.example", name="Homepage race")
+        # Disjoint languages avoid PageUrl's uniqueness constraint masking
+        # duplicate homepages. Neither page starts as the homepage.
+        with override_settings(
+            CMS_LANGUAGES={
+                site.pk: [
+                    {"code": "en", "name": "English"},
+                    {"code": "de", "name": "German"},
+                ]
+            }
+        ):
+            first = create_page("First", "nav_playground.html", "en", site=site)
+            second = create_page("Second", "nav_playground.html", "de", site=site)
+
+        first_selected = Event()
+        release_first = Event()
+        second_started = Event()
+
+        def select_first():
+            close_old_connections()
+            try:
+                with transaction.atomic():
+                    Site.objects.select_for_update().get(pk=site.pk)
+                    Page.objects.get(pk=first.pk).set_as_homepage()
+                    first_selected.set()
+                    if not release_first.wait(10):
+                        raise TimeoutError("First homepage transaction was not released")
+            finally:
+                connection.close()
+
+        def select_second():
+            close_old_connections()
+            try:
+                page = Page.objects.get(pk=second.pk)
+
+                def mark_started(execute, sql, params, many, context):
+                    second_started.set()
+                    return execute(sql, params, many, context)
+
+                with connection.execute_wrapper(mark_started), transaction.atomic():
+                    page.set_as_homepage()
+            finally:
+                connection.close()
+
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            first_result = executor.submit(select_first)
+            try:
+                self.assertTrue(first_selected.wait(10))
+                second_result = executor.submit(select_second)
+                self.assertTrue(second_started.wait(10))
+                # The second selection must wait even though its page belongs
+                # to a different tree and has no overlapping language URLs.
+                with self.assertRaises(FutureTimeoutError):
+                    second_result.result(timeout=1)
+            finally:
+                release_first.set()
+            first_result.result(timeout=10)
+            second_result.result(timeout=10)
+
+        self.assertEqual(list(Page.objects.filter(site=site, is_home=True)), [second])
+        self.assertEqual(first.reload().get_path("en"), "first")
+        self.assertEqual(second.reload().get_path("de"), "")
 
 
 class PageMigrationTestCase(CMSTestCase):
