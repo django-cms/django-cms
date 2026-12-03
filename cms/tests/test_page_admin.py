@@ -4067,6 +4067,53 @@ class PermissionsOnPageTest(PermissionsTestCase):
         self.assertFalse(old_home.reload().is_home)
         self.assertTrue(new_home.reload().is_home)
 
+    @staticmethod
+    def _while_waiting_for_site_lock(competing_write):
+        """Run ``competing_write`` as if it committed while the next page write waited for the site lock."""
+        from cms.pages import transactions
+
+        lock_sites = transactions.lock_sites
+        pending = [competing_write]
+
+        def lock(site_ids):
+            if pending:
+                pending.pop()()
+            return lock_sites(site_ids)
+
+        return patch.object(transactions, "lock_sites", side_effect=lock)
+
+    def test_set_home_checks_permissions_after_waiting_for_site_lock(self):
+        winning_home = create_page("winning-home", "nav_playground.html", "en")
+        target = create_page("target-home", "nav_playground.html", "en")
+        staff_user = self.get_staff_user_with_no_permissions()
+        self.add_permission(staff_user, "change_page")
+        self.add_page_permission(staff_user, target, can_change=True)
+        endpoint = self.get_admin_url(Page, "set_home", target.pk)
+
+        # Simulate another selection committing while this request waits for
+        # the site lock. The editor cannot demote that request's homepage.
+        with self.login_user_context(staff_user), self._while_waiting_for_site_lock(winning_home.set_as_homepage):
+            response = self.client.post(endpoint)
+
+        self.assertEqual(response.status_code, 403)
+        # The simulated competing write shares this request's transaction
+        # and is rolled back on denial; a real competing commit is separate.
+        self.assertFalse(target.reload().is_home)
+
+    def test_set_home_returns_404_if_target_is_deleted_while_waiting(self):
+        target = create_page("target-home", "nav_playground.html", "en")
+        endpoint = self.get_admin_url(Page, "set_home", target.pk)
+        staff_user = self.get_staff_user_with_no_permissions()
+        self.add_permission(staff_user, "change_page")
+        self.add_page_permission(staff_user, target, can_change=True)
+
+        with self.login_user_context(staff_user), self._while_waiting_for_site_lock(
+            Page.objects.filter(pk=target.pk).delete
+        ):
+            response = self.client.post(endpoint)
+
+        self.assertEqual(response.status_code, 404)
+
     def test_get_permissions_page_permissions_can_change_without_global_permission(self):
         """Ensure PageAdmin.get_permissions computes can_change from allowed page paths.
 
