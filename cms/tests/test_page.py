@@ -23,6 +23,7 @@ from cms.api import add_plugin, create_page, create_page_content
 from cms.cache.page import get_page_cache
 from cms.forms.validators import validate_url_uniqueness
 from cms.models import Page, PageContent
+from cms.models.pagemodel import _lock_homepage_site
 from cms.models.placeholdermodel import Placeholder
 from cms.models.pluginmodel import CMSPlugin
 from cms.sitemaps import CMSSitemap
@@ -39,7 +40,41 @@ def _get_current_site():
 
 
 class HomepageConcurrencyTests(TransactionTestCase):
-    @skipUnlessDBFeature("has_select_for_update")
+    @skipUnlessDBFeature("has_select_for_no_key_update")
+    def test_homepage_site_lock_allows_child_creation_to_commit(self):
+        site = Site.objects.get_current()
+        parent = create_page("Parent", "nav_playground.html", "en", site=site)
+
+        def create_child():
+            close_old_connections()
+            try:
+                with transaction.atomic():
+                    with connection.cursor() as cursor:
+                        cursor.execute("SET LOCAL lock_timeout = '2s'")
+                    child = create_page(
+                        "Child",
+                        "nav_playground.html",
+                        "en",
+                        site=site,
+                        parent=Page.objects.get(pk=parent.pk),
+                    )
+                return child.pk
+            finally:
+                connection.close()
+
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            with transaction.atomic():
+                _lock_homepage_site(site.pk)
+                # Child creation must commit while homepage selection holds
+                # the site lock. Otherwise it can keep a tree root locked
+                # while waiting for the site FK check, causing a deadlock
+                # when homepage selection tries to lock that root.
+                child_pk = executor.submit(create_child).result(timeout=10)
+
+        self.assertEqual(Page.objects.get(pk=child_pk).parent_id, parent.pk)
+        self.assertEqual(parent.reload().numchild, 1)
+
+    @skipUnlessDBFeature("has_select_for_no_key_update")
     def test_homepage_selection_waits_for_current_selection_to_commit(self):
         site = Site.objects.create(domain="homepage-race.example", name="Homepage race")
         # Disjoint languages avoid PageUrl's uniqueness constraint masking
@@ -63,7 +98,7 @@ class HomepageConcurrencyTests(TransactionTestCase):
             close_old_connections()
             try:
                 with transaction.atomic():
-                    Site.objects.select_for_update().get(pk=site.pk)
+                    _lock_homepage_site(site.pk)
                     Page.objects.get(pk=first.pk).set_as_homepage()
                     first_selected.set()
                     if not release_first.wait(10):
