@@ -672,9 +672,9 @@ class CMSPluginBase(admin.ModelAdmin, metaclass=CMSPluginBaseMetaclass):
         they ask the same object. An introspection that read
         ``cls.form.base_fields`` instead answered about a different field list:
         a form may build fields in its own ``__init__``, and ``base_fields``
-        omits those -- measured on one deployment, 36 of 135 installed plugin
-        types had form fields no schema reported while the write validated
-        against them.
+        omits those -- on one real site, 36 of its 135 installed plugin types
+        had form fields no schema reported while the write validated against
+        them.
         """
         from django.contrib.admin.utils import flatten_fieldsets
         from django.forms.models import modelform_factory

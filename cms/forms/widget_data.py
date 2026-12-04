@@ -197,14 +197,13 @@ def as_widget_data(fields, values):
     that a field a form adds in its ``__init__`` is encoded too.
 
     Additive and non-destructive: see the module docstring for why that
-    matters. A value whose encoder raises is left unencoded for
+    matters. A key in *values* that is not a field's name is taken as a
+    widget's own key and wins over what an encoder writes there, so a caller
+    can still change one part of a composite value. A value whose encoder raises is left unencoded for
     :func:`unreadable` to report; swallowing the failure and writing the
     default is the behaviour this module exists to remove.
     """
     out = MultiValueDict()
-    for name, value in values.items():
-        out.setlist(name, posted_values(fields.get(name), value))
-
     for name, field in fields.items():
         if name not in values:
             continue                      # absent, and not ours to invent
@@ -216,6 +215,13 @@ def as_widget_data(fields, values):
             encoder(widget, name, values[name], out)
         except Exception:
             continue
+
+    # The caller's own entries go in last. For a field's name that restores
+    # the plain value beside its encoding; for any other key it is a caller
+    # addressing a widget's key directly (``name_1`` of a MultiWidget), which
+    # an encoding of the whole value must not overwrite.
+    for name, value in values.items():
+        out.setlist(name, posted_values(fields.get(name), value))
     return out
 
 
