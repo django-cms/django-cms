@@ -159,23 +159,6 @@ def template_slot_caching(method: Callable) -> Callable:
     return method
 
 
-def _widget_data(widget, name: str, value) -> dict:
-    """``value`` under the keys ``widget`` reads the field ``name`` from.
-
-    One key, the field's name, for most widgets. A ``MultiWidget`` reads one key
-    per sub-widget instead, and takes the value apart for them as it does to
-    render them.
-    """
-    if not isinstance(widget, forms.MultiWidget):
-        return {name: value}
-    if not isinstance(value, (list, tuple)):
-        value = widget.decompress(value)
-    data = {}
-    for suffix, subwidget, part in zip(widget.widgets_names, widget.widgets, value, strict=False):
-        data.update(_widget_data(subwidget, name + suffix, part))
-    return data
-
-
 class CMSPluginBase(admin.ModelAdmin, metaclass=CMSPluginBaseMetaclass):
     """
     Inherits :class:`django:django.contrib.admin.ModelAdmin` and in most respects behaves like a
@@ -721,7 +704,7 @@ class CMSPluginBase(admin.ModelAdmin, metaclass=CMSPluginBaseMetaclass):
         form would show. A plugin whose form needs the request -- for its fields,
         its choices or its validation -- overrides this classmethod.
 
-        One step stands between ``data`` and the bound form, and it exists
+        Two steps stand between ``data`` and the bound form, and both exist
         because a form's ``data`` is an HTML POST while a caller here has no
         browser:
 
@@ -735,30 +718,35 @@ class CMSPluginBase(admin.ModelAdmin, metaclass=CMSPluginBaseMetaclass):
           model's attributes instead (``model_to_dict``) could see neither: a
           one-field change to an entangled plugin was refused as missing
           required fields that were plainly set on it.
-
-          The value goes in under the keys the field's widget reads it from. A
-          ``MultiWidget`` reads one key per sub-widget (``name_0``, ``name_1``)
-          and none under the field's own name, so a split date and time left
-          under ``name`` would be read back as empty.
+        * **Widget-shaped input.** A composite widget reads keys of its own
+          rather than ``data[name]``, so the values are encoded as
+          :mod:`cms.forms.widget_data` describes, and a value no widget would
+          read is refused there rather than written as empty. So is a value
+          for a disabled field, which the form would ignore.
 
         :raises ~django.core.exceptions.ValidationError: keyed by field name,
-            for data the form rejects.
+            for data the form rejects and for values no widget would read.
         """
+        from cms.forms.widget_data import as_widget_data, refuse_unreadable
+
         form_class = cls.data_form_class()
 
-        # Unbound, on the instance, for a change. `.fields` rather than
+        # Unbound, and on the instance for a change. `.fields` rather than
         # `.base_fields` throughout: the two differ for any form that builds a
         # field in its __init__, and the list that counts is the one the bound
         # form a moment later will validate against.
-        values = dict(data)
+        editor_form = form_class(instance=instance)
+        form_fields = editor_form.fields
+
+        stored, values = {}, dict(data)
         if instance is not None:
-            editor_form = form_class(instance=instance)
-            stored = {}
-            for name, field in editor_form.fields.items():
-                stored.update(_widget_data(field.widget, name, editor_form[name].value()))
+            stored = {name: editor_form[name].value() for name in form_fields}
             values = {**stored, **data}
 
-        form = form_class(data=values, instance=instance)
+        encoded = as_widget_data(form_fields, values)
+        refuse_unreadable(form_fields, data, stored, encoded)
+
+        form = form_class(data=encoded, instance=instance)
         if not form.is_valid():
             raise ValidationError(form.errors)
         return form
