@@ -56,9 +56,10 @@ replaces reported success.
 
 from __future__ import annotations
 
+import json
 from collections.abc import Mapping
 
-from django.forms.fields import FileField
+from django.forms.fields import FileField, JSONField
 from django.forms.widgets import MultiWidget
 from django.utils.datastructures import MultiValueDict
 
@@ -190,7 +191,17 @@ def posted_values(field, value):
     always carries at least one value; it fires here only for the empty list we
     write to mean "nothing", which is exactly when returning the default is
     right.
+
+    A ``JSONField`` is the one field for which an empty container is a value
+    rather than nothing, and Django's own field would lose it as well: it
+    counts a Python ``[]`` or ``{}`` among its empty values and cleans it to
+    ``None``. So for that field an empty list, tuple or dict is posted as the
+    JSON a browser would send, ``"[]"`` or ``"{}"``, which the field reads back
+    as the container. A required JSONField still refuses it, as it does in a
+    browser.
     """
+    if isinstance(field, JSONField) and isinstance(value, (list, tuple, dict)) and not value:
+        return [json.dumps(value)]
     return _posted(getattr(field, "widget", None), value)
 
 

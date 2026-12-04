@@ -131,6 +131,13 @@ class PostedValuesTest(SimpleTestCase):
         # satisfy getlist and read back as None through get.
         self.assertEqual(posted_values(forms.CharField(), []), [])
 
+    def test_an_empty_container_is_posted_as_json_for_a_json_field(self):
+        # The one field for which [] and {} are values. Django's JSONField
+        # cleans the Python containers to None, and reads the strings back.
+        self.assertEqual(posted_values(forms.JSONField(), []), ["[]"])
+        self.assertEqual(posted_values(forms.JSONField(), ()), ["[]"])
+        self.assertEqual(posted_values(forms.JSONField(), {}), ["{}"])
+
     def test_a_field_this_encoder_has_never_seen_still_posts_its_value(self):
         self.assertEqual(posted_values(None, "x"), ["x"])
 
@@ -412,6 +419,95 @@ class CleanPluginDataTest(CMSTestCase):
             # Leaving it out is how a disabled field is left alone.
             form = self._clean({"external_link": "https://example.com/new"}, instance=self.link)
             self.assertEqual(form.cleaned_data["name"], "Original")
+
+    def test_a_nullable_boolean_takes_true_false_and_none(self):
+        """``False`` is a value here, not an absence, and is read as one.
+
+        ``NullBooleanSelect`` decodes the Python booleans as well as the
+        strings its options post, so nothing needs encoding for it.
+        """
+
+        def form_with(stored):
+            class FlagForm(forms.ModelForm):
+                flag = forms.NullBooleanField(required=False)
+
+                class Meta:
+                    model = Link
+                    fields = ["name", "external_link"]
+
+                def __init__(self, *args, **kwargs):
+                    super().__init__(*args, **kwargs)
+                    self.initial["flag"] = stored
+
+            return FlagForm
+
+        for value in (True, False, None):
+            with self.subTest(supplied=value), patch.object(LinkPlugin, "form", form_with(True)):
+                form = self._clean({"flag": value}, instance=self.link)
+                self.assertIs(form.cleaned_data["flag"], value)
+            with self.subTest(stored=value), patch.object(LinkPlugin, "form", form_with(value)):
+                form = self._clean({"name": "Renamed"}, instance=self.link)
+                self.assertIs(form.cleaned_data["flag"], value)
+
+    def test_a_change_to_another_field_keeps_a_composite_value(self):
+        """The baseline is the stored value, not the widget's rendering of it.
+
+        ``BoundField.value()`` answers with the value itself;
+        ``format_value()`` belongs to rendering and is never asked. So a
+        widget whose rendered output it could not take apart again loses
+        nothing.
+        """
+        stored = {"left": "L", "right": "R"}
+
+        class RenderOnlyWidget(PairWidget):
+            def format_value(self, value):
+                return "not something decompress() could take apart"
+
+        class StoredPairForm(forms.ModelForm):
+            pair = PairField(widget=RenderOnlyWidget())
+
+            class Meta:
+                model = Link
+                fields = ["name", "external_link"]
+
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                self.initial["pair"] = stored
+
+        with patch.object(LinkPlugin, "form", StoredPairForm):
+            form = self._clean({"name": "Renamed"}, instance=self.link)
+
+        self.assertEqual(form.cleaned_data["name"], "Renamed")
+        self.assertEqual(form.cleaned_data["pair"], stored)
+
+    def test_an_empty_json_container_is_kept_as_one(self):
+        """``[]`` and ``{}`` are values of a JSON field, not the absence of one.
+
+        For an optional field, as in a browser: a required ``JSONField``
+        refuses an empty container there too, which is Django's own rule.
+        """
+
+        def form_with(stored):
+            class JSONForm(forms.ModelForm):
+                payload = forms.JSONField(required=False)
+
+                class Meta:
+                    model = Link
+                    fields = ["name", "external_link"]
+
+                def __init__(self, *args, **kwargs):
+                    super().__init__(*args, **kwargs)
+                    self.initial["payload"] = stored
+
+            return JSONForm
+
+        for empty in ([], {}):
+            with self.subTest(stored=empty), patch.object(LinkPlugin, "form", form_with(empty)):
+                form = self._clean({"name": "Renamed"}, instance=self.link)
+                self.assertEqual(form.cleaned_data["payload"], empty)
+            with self.subTest(supplied=empty), patch.object(LinkPlugin, "form", form_with([1])):
+                form = self._clean({"payload": empty}, instance=self.link)
+                self.assertEqual(form.cleaned_data["payload"], empty)
 
     def test_a_value_no_widget_reads_is_refused_rather_than_dropped(self):
         class IgnoringForm(forms.ModelForm):
