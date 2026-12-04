@@ -15,6 +15,7 @@ from unittest.mock import patch
 
 from django import forms
 from django.core.exceptions import ValidationError
+from django.core.files.base import ContentFile
 from django.test import SimpleTestCase
 from django.utils.datastructures import MultiValueDict
 
@@ -60,6 +61,22 @@ class PairField(forms.MultiValueField):
         if not data_list:
             return {}
         return {"left": data_list[0], "right": data_list[1]}
+
+
+class NestedWidget(forms.MultiWidget):
+    """Sub-widgets with names of their own, one composite and one multi-valued."""
+
+    def __init__(self, **kwargs):
+        kwargs.setdefault(
+            "widgets",
+            {"pair": PairWidget(), "tags": forms.SelectMultiple(choices=[("a", "A"), ("b", "B")])},
+        )
+        super().__init__(**kwargs)
+
+    def decompress(self, value):
+        if isinstance(value, dict):
+            return [value.get("pair"), value.get("tags")]
+        return [None, None]
 
 
 class IndexedWidget(forms.Widget):
@@ -134,6 +151,33 @@ class AsWidgetDataTest(SimpleTestCase):
         self.assertEqual(
             fields["pair"].widget.value_from_datadict(encoded, {}, "pair"), ["L", "R"]
         )
+
+    def test_a_multiwidget_names_its_sub_widgets_and_each_reads_its_own_keys(self):
+        # A widget built from a dict names its sub-widgets itself, and a
+        # sub-widget may be composite or take several values. `nested_0` and
+        # `nested_1` would be read by nothing here.
+        widget = NestedWidget()
+        fields = {"nested": forms.Field(widget=widget)}
+        value = {"pair": {"left": "L", "right": "R"}, "tags": ["a", "b"]}
+        encoded = as_widget_data(fields, {"nested": value})
+
+        self.assertEqual(encoded.get("nested_pair_0"), "L")
+        self.assertEqual(encoded.get("nested_pair_1"), "R")
+        self.assertEqual(encoded.getlist("nested_tags"), ["a", "b"])
+        self.assertNotIn("nested_0", encoded)
+        self.assertEqual(
+            widget.value_from_datadict(encoded, {}, "nested"), [["L", "R"], ["a", "b"]]
+        )
+        self.assertEqual(unreadable(fields, {"nested": value}, encoded), {})
+
+    def test_a_list_is_a_multiwidgets_parts_already(self):
+        # As MultiWidget itself renders one: only a value that is not a list
+        # goes through decompress.
+        fields = {"pair": PairField()}
+        encoded = as_widget_data(fields, {"pair": ["L", "R"]})
+
+        self.assertEqual(encoded.get("pair_0"), "L")
+        self.assertEqual(encoded.get("pair_1"), "R")
 
     def test_a_declared_inverse_is_used_where_one_exists(self):
         fields = {"rows": forms.JSONField(widget=DeclaredIndexedWidget())}
@@ -314,6 +358,60 @@ class CleanPluginDataTest(CMSTestCase):
             )
 
         self.assertEqual(form.cleaned_data["name"], "L/R")
+
+    def test_a_change_to_another_field_keeps_a_stored_file(self):
+        """A file left out of a change is kept, not refused as unreadable.
+
+        A file widget reads uploads, never ``data``, so the stored file cannot
+        be handed back to it. It does not need to be: ``FileField.clean()``
+        answers with the initial file when nothing is uploaded.
+        """
+        stored = ContentFile(b"stored", name="stored.txt")
+
+        class FileForm(forms.ModelForm):
+            attachment = forms.FileField(required=False)
+
+            class Meta:
+                model = Link
+                fields = ["name", "external_link"]
+
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                self.initial["attachment"] = stored
+
+        with patch.object(LinkPlugin, "form", FileForm):
+            form = self._clean({"name": "Renamed"}, instance=self.link)
+
+        self.assertEqual(form.cleaned_data["name"], "Renamed")
+        self.assertIs(form.cleaned_data["attachment"], stored)
+
+    def test_a_value_supplied_for_a_disabled_field_is_refused(self):
+        """A disabled field cleans to its initial value whatever is sent.
+
+        The widget reads the supplied value perfectly well; the form then
+        ignores it. The write would report success having changed nothing.
+        """
+
+        class DisabledForm(forms.ModelForm):
+            name = forms.CharField(disabled=True)
+
+            class Meta:
+                model = Link
+                fields = ["name", "external_link"]
+
+        with patch.object(LinkPlugin, "form", DisabledForm):
+            with self.assertRaises(ValidationError) as caught:
+                self._clean({"name": "Renamed"}, instance=self.link)
+            self.assertIn("disabled", caught.exception.message_dict["name"][0])
+
+            # Any value, the one it already holds included: nothing here can
+            # tell a caller's raw value from the form's own reliably.
+            with self.assertRaises(ValidationError):
+                self._clean({"name": "Original"}, instance=self.link)
+
+            # Leaving it out is how a disabled field is left alone.
+            form = self._clean({"external_link": "https://example.com/new"}, instance=self.link)
+            self.assertEqual(form.cleaned_data["name"], "Original")
 
     def test_a_value_no_widget_reads_is_refused_rather_than_dropped(self):
         class IgnoringForm(forms.ModelForm):

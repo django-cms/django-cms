@@ -721,7 +721,8 @@ class CMSPluginBase(admin.ModelAdmin, metaclass=CMSPluginBaseMetaclass):
         * **Widget-shaped input.** A composite widget reads keys of its own
           rather than ``data[name]``, so the values are encoded as
           :mod:`cms.forms.widget_data` describes, and a value no widget would
-          read is refused there rather than written as empty.
+          read is refused there rather than written as empty. So is a value
+          for a disabled field, which the form would ignore.
 
         :raises ~django.core.exceptions.ValidationError: keyed by field name,
             for data the form rejects and for values no widget would read.

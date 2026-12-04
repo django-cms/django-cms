@@ -58,6 +58,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 
+from django.forms.fields import FileField
 from django.forms.widgets import MultiWidget
 from django.utils.datastructures import MultiValueDict
 
@@ -101,9 +102,23 @@ def _encode_declared(widget, name, value, out):
 
 
 def _encode_multiwidget(widget, name, value, out):
-    """``name_0``, ``name_1``... from the widget's own ``decompress``."""
-    for index, part in enumerate(widget.decompress(value)):
-        out.setlist(f"{name}_{index}", [part])
+    """One key per sub-widget, named and taken apart as the widget does it.
+
+    The same steps ``MultiWidget`` takes to render: a list is the parts
+    already, anything else goes through ``decompress``, and each part belongs
+    to the sub-widget whose name is ``name + widgets_names[i]`` -- ``_0``,
+    ``_1`` by default, but a widget built from a dict names its own.
+
+    A part is then encoded for the sub-widget that reads it, so a child that is
+    itself composite, or that reads several values, gets its own keys rather
+    than one value under a key it never looks at.
+    """
+    parts = value if isinstance(value, (list, tuple)) else widget.decompress(value)
+    for suffix, subwidget, part in zip(widget.widgets_names, widget.widgets, parts, strict=False):
+        key = name + suffix
+        encoder = encoder_for(subwidget)
+        if encoder is None or not encoder(subwidget, key, part, out):
+            out.setlist(key, _posted(subwidget, part))
     return True
 
 
@@ -176,10 +191,14 @@ def posted_values(field, value):
     write to mean "nothing", which is exactly when returning the default is
     right.
     """
+    return _posted(getattr(field, "widget", None), value)
+
+
+def _posted(widget, value):
+    """:func:`posted_values`, asked of the widget that reads the value."""
     if value is None:
         return []
-    several = bool(getattr(getattr(field, "widget", None),
-                           "allow_multiple_selected", False))
+    several = bool(getattr(widget, "allow_multiple_selected", False))
     if isinstance(value, (list, tuple)):
         if several:
             return list(value)
@@ -289,6 +308,10 @@ def refuse_unreadable(fields, supplied, stored, encoded):
       send this field, so a partial change would re-save the plugin with it
       emptied -- data loss caused by editing something else. Only a populated
       field counts: a stored value that is already empty has nothing to lose.
+      Nor has a stored file, which the form keeps when none is uploaded.
+
+    A third is not about widgets at all but loses a value the same way: a
+    value supplied for a **disabled** field, which the form never reads.
 
     Reported together so a caller hears about every field at once, keyed by
     field name exactly like any other form error.
@@ -311,8 +334,23 @@ def refuse_unreadable(fields, supplied, stored, encoded):
                   "or give the widget a value_to_datadict() inverse. The value "
                   "is refused rather than lost.") % {"widget": widget}]
 
+    # Not a widget's doing but the same loss: a form cleans a disabled field
+    # from its initial value and never looks at what was sent. Any value is
+    # refused, an unchanged one included -- telling the two apart would mean
+    # comparing a caller's raw value with a form's, which differ in type.
+    for name in supplied:
+        if getattr(fields.get(name), "disabled", False):
+            errors.setdefault(name, []).append(
+                _("This field is disabled, so the form ignores any value sent "
+                  "for it. Leave it out. The value is refused rather than "
+                  "silently dropped."))
+
+    # A stored file is the exception: its widget reads uploads, never `data`,
+    # so it cannot be read back -- and has nothing to lose, because
+    # FileField.clean() answers with the initial file when none is uploaded.
     outstanding = {name: value for name, value in stored.items()
-                   if name not in supplied}
+                   if name not in supplied
+                   and not isinstance(fields.get(name), FileField)}
     for name, (widget, _reason) in unreadable(fields, outstanding, encoded).items():
         errors.setdefault(name, []).append(
             _("This field already holds a value that %(widget)s cannot read "
