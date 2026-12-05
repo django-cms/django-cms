@@ -475,23 +475,29 @@ class PageFixtureManagementTestCase(NavextendersFixture, CMSTestCase):
         self.assertEqual(CMSPlugin.objects.filter(language='de').count(), number_start_plugins)
 
         root_page = Page.objects.get_home(site)
-        root_plugins = CMSPlugin.objects.filter(placeholder=root_page.get_placeholders('en').get(slot="body"))
+        root_plugins_en = CMSPlugin.objects.filter(placeholder=root_page.get_placeholders('en').get(slot="body"))
+        root_plugins_de = CMSPlugin.objects.filter(placeholder=root_page.get_placeholders('de').get(slot="body"))
 
-        first_plugin_en, _ = root_plugins.get(language='en', parent=None).get_plugin_instance()
-        first_plugin_de, _ = root_plugins.get(language='de', parent=None).get_plugin_instance()
+        first_plugin_en, _ = root_plugins_en.get(language='en', parent=None).get_plugin_instance()
+        first_plugin_de, _ = root_plugins_de.get(language='de', parent=None).get_plugin_instance()
 
         self.assertEqual(first_plugin_en.plugin_type, first_plugin_de.plugin_type)
 
-        link_en, _ = root_plugins.get(language='en', plugin_type='LinkPlugin').get_plugin_instance()
-        link_de, _ = root_plugins.get(language='de', plugin_type='LinkPlugin').get_plugin_instance()
+        link_en, _ = root_plugins_en.get(language='en', plugin_type='LinkPlugin').get_plugin_instance()
+        link_de, _ = root_plugins_de.get(language='de', plugin_type='LinkPlugin').get_plugin_instance()
 
         self.assertEqual(link_en.external_link, link_de.external_link)
         self.assertEqual(link_en.position, link_de.position)
 
-        stack_plugins = CMSPlugin.objects.filter(placeholder=root_page.get_placeholders('en').get(slot="right-column"))
+        stack_plugins_en = CMSPlugin.objects.filter(
+            placeholder=root_page.get_placeholders('en').get(slot="right-column")
+        )
+        stack_plugins_de = CMSPlugin.objects.filter(
+            placeholder=root_page.get_placeholders('de').get(slot="right-column")
+        )
 
-        stack_text_en, _ = stack_plugins.get(language='en', plugin_type='TextPlugin').get_plugin_instance()
-        stack_text_de, _ = stack_plugins.get(language='de', plugin_type='TextPlugin').get_plugin_instance()
+        stack_text_en, _ = stack_plugins_en.get(language='en', plugin_type='TextPlugin').get_plugin_instance()
+        stack_text_de, _ = stack_plugins_de.get(language='de', plugin_type='TextPlugin').get_plugin_instance()
 
         self.assertEqual(stack_text_en.plugin_type, stack_text_de.plugin_type)
         self.assertEqual(stack_text_en.body, stack_text_de.body)
@@ -610,7 +616,7 @@ class PageFixtureManagementTestCase(NavextendersFixture, CMSTestCase):
 
         # create an empty title language
         root_page = Page.objects.get_home(site)
-        create_page_content("de", "root page de", root_page)
+        create_page_content("de", "root page de", root_page, template="nav_playground.html")
 
         out = StringIO()
         management.call_command(
@@ -640,8 +646,8 @@ class PageFixtureManagementTestCase(NavextendersFixture, CMSTestCase):
 
         # create an empty title language
         root_page = Page.objects.get_home(site)
-        create_page_content("de", "root page de", root_page)
-        ph = root_page.get_placeholders('en').get(slot="body")
+        create_page_content("de", "root page de", root_page, template="nav_playground.html")
+        ph = root_page.get_placeholders('de').get(slot="body")
         add_plugin(ph, "TextPlugin", "de", body="Hello World")
 
         out = StringIO()
@@ -666,8 +672,8 @@ class PageFixtureManagementTestCase(NavextendersFixture, CMSTestCase):
 
         # create an empty title language
         root_page = Page.objects.get_home(site)
-        create_page_content("de", "root page de", root_page)
-        ph = root_page.get_placeholders('en').get(slot="body")
+        create_page_content("de", "root page de", root_page, template="nav_playground.html")
+        ph = root_page.get_placeholders('de').get(slot="body")
         add_plugin(ph, "TextPlugin", "de", body="Hello World")
 
         root_plugins = CMSPlugin.objects.filter(placeholder=ph)
