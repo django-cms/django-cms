@@ -7,6 +7,7 @@ from django.db import transaction
 from cms.api import copy_plugins_to_language, create_page_content
 from cms.management.commands.subcommands.base import SubcommandsCommand
 from cms.models import EmptyPageContent, Page
+from cms.pages.transactions import lock_sites
 from cms.pages.utils import get_available_slug
 from cms.pages.validation import CREATE_CONTENT_FIELDS
 from cms.shared.operations import OperationContext
@@ -183,6 +184,9 @@ class CopySiteCommand(SubcommandsCommand):
         # model as it is, also to a site whose languages are not configured
         # yet, which the copy_page_tree service rightly refuses an editor.
         with transaction.atomic():
+            # Match the site-before-tree lock order of all page writes, including
+            # when the source homepage is copied after other root pages.
+            lock_sites([to_site.pk])
             for page in pages:
                 new_page = page.copy_with_descendants(
                     target_page=None,
