@@ -392,6 +392,17 @@ django-entangled -- is seen as well. ``CMSPluginBase.data_form_class()`` is the
 form class used for both, so what describes a plugin's accepted fields and what
 validates them are the same object.
 
+Values are encoded the way each field's widget reads them, since a form's
+``data`` is an HTML POST and a composite widget does not read ``data[name]``. A
+``MultiWidget`` is handled as it is. Any other widget whose input is of its own
+making defines ``value_to_datadict(name, value)``, the inverse of its
+``value_from_datadict()``: it returns a mapping of the keys the widget reads to
+their values, or to a list of values for a key it reads with ``getlist()``. A
+value no widget would read is refused rather than written as empty.
+djangocms-attributes-field declares the hook for its ``AttributesWidget``; with
+a release that does not, a plugin's attributes have to be sent in the widget's
+own keys.
+
 One frame for all services
 ==========================
 
