@@ -4826,6 +4826,58 @@ class PermissionsOnPageTest(PermissionsTestCase):
             self.assertRedirects(response, endpoint)
             self.assertTrue(self._page_permission_exists(user=staff_user_2, can_view=True))
 
+    @override_settings(
+        CMS_PAGE_CACHE=True,
+        # Leave the CMS page cache as the only cache in front of the page.
+        MIDDLEWARE=[m for m in settings.MIDDLEWARE if "django.middleware.cache" not in m],
+    )
+    def test_view_restriction_without_advanced_settings_invalidates_page_cache(self):
+        """
+        A view restriction added by a user who may change the page's permissions
+        but not its advanced settings applies to anonymous visitors right away:
+        the page and its descendants are no longer served from the page cache.
+        """
+        from django.core.cache import cache
+
+        cache.clear()
+        self.addCleanup(cache.clear)
+
+        page = self._permissions_page
+        child = create_page("permissions-child", "nav_playground.html", "en", parent=page)
+        endpoint = self.get_admin_url(Page, "advanced", page.pk) + "?language=en"
+        staff_user = self.get_staff_user_with_no_permissions()
+        staff_user_2 = self.get_staff_page_user(created_by=staff_user)
+
+        data = self._get_page_view_restrictions_data(
+            page=page.pk,
+            user=staff_user_2.pk,
+        )
+        data["_continue"] = "1"
+
+        self.add_permission(staff_user, "change_page")
+        self.add_permission(staff_user, "add_pagepermission")
+        self.add_page_permission(
+            staff_user,
+            page,
+            can_change=True,
+            can_change_permissions=True,
+            can_change_advanced_settings=False,
+        )
+        urls = [page.get_absolute_url("en"), child.get_absolute_url("en")]
+
+        for url in urls:
+            # The second request is answered by the page cache
+            self.assertEqual(self.client.get(url).status_code, 200)
+            self.assertEqual(self.client.get(url).status_code, 200)
+
+        with self.login_user_context(staff_user):
+            response = self.client.post(endpoint, data)
+            self.assertEqual(response.status_code, 302)
+            self.assertTrue(self._page_permission_exists(user=staff_user_2, can_view=True))
+
+        for url in urls:
+            self.assertEqual(self.client.get(url).status_code, 404)
+
     def test_user_cant_add_page_view_restrictions(self):
         """
         User can't add page view restrictions if he

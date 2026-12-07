@@ -1,5 +1,7 @@
 from django.contrib.auth import get_user_model
+from django.db import transaction
 
+from cms.cache import invalidate_cms_page_cache
 from cms.cache.permissions import clear_user_permission_cache
 from cms.models import PageUser, PageUserGroup
 from menus.menu_pool import menu_pool
@@ -123,10 +125,28 @@ def _clear_users_permissions(instance):
         menu_pool.clear(all=True)
 
 
+def _invalidate_page_cache_for_view_restriction(instance):
+    """A view restriction takes pages away from anonymous visitors, but the page
+    cache is consulted before any permission check and still holds the responses
+    rendered while those pages were public. Drop them -- the restriction may cover
+    a whole subtree, so the page cache is invalidated as a whole.
+
+    Rows without ``can_view`` do not affect what anonymous visitors may see, and
+    lifting a restriction leaves nothing stale behind (restricted pages are never
+    served from the page cache), so neither invalidates the cache.
+    """
+    if instance.can_view:
+        invalidate_cms_page_cache()
+        # The row is not visible to other connections before the transaction
+        # commits: a concurrent anonymous request would cache the page again.
+        transaction.on_commit(invalidate_cms_page_cache)
+
+
 def pre_save_pagepermission(instance, raw, **kwargs):
     if raw:
         return
     _clear_users_permissions(instance)
+    _invalidate_page_cache_for_view_restriction(instance)
 
 
 def pre_delete_pagepermission(instance, **kwargs):
