@@ -719,15 +719,20 @@ class CMSPluginBase(admin.ModelAdmin, metaclass=CMSPluginBaseMetaclass):
           one-field change to an entangled plugin was refused as missing
           required fields that were plainly set on it.
         * **Widget-shaped input.** A composite widget reads keys of its own
-          rather than ``data[name]``, so the values are encoded as
-          :mod:`cms.forms.widget_data` describes, and a value no widget would
-          read is refused there rather than written as empty. So is a value
-          for a disabled field, which the form would ignore.
+          rather than ``data[name]``, so each value is also written under the
+          keys its widget reads. A ``MultiWidget`` is taken apart with its own
+          ``decompress()``. Any other widget with input of its own declares the
+          inverse of its ``value_from_datadict()`` by defining
+          ``value_to_datadict(name, value)``, which returns a mapping of the
+          keys it reads to their values, or to a list of values for a key it
+          reads with ``getlist()``. A value no widget would read is refused
+          rather than written as empty. So is a value for a disabled field,
+          which the form would ignore.
 
         :raises ~django.core.exceptions.ValidationError: keyed by field name,
             for data the form rejects and for values no widget would read.
         """
-        from cms.forms.widget_data import as_widget_data, refuse_unreadable
+        from cms.forms._widget_data import as_widget_data, refuse_unreadable
 
         form_class = cls.data_form_class()
 

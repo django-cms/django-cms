@@ -2,7 +2,7 @@
 
 Two layers, tested separately on purpose:
 
-* :mod:`cms.forms.widget_data` on its own, against widgets declared here. The
+* ``cms.forms._widget_data`` on its own, against widgets declared here. The
   interesting widgets are other people's -- a MultiWidget from
   djangocms-frontend, an attributes widget, a bespoke indexed one in a
   project's own package -- so the tests declare the *shapes* rather than depending on any of
@@ -20,9 +20,8 @@ from django.test import SimpleTestCase
 from django.utils.datastructures import MultiValueDict
 
 from cms.api import add_plugin, create_page
-from cms.forms.widget_data import (
+from cms.forms._widget_data import (
     as_widget_data,
-    declared_inverse_is_sound,
     posted_values,
     refuse_unreadable,
     unreadable,
@@ -265,20 +264,21 @@ class UnreadableTest(SimpleTestCase):
                     unreadable(fields, values, as_widget_data(fields, values)), {}
                 )
 
-    def test_declared_inverse_is_sound_agrees_with_unreadable(self):
-        # The contract a package can assert for itself. A widget that passes
-        # here cannot be reported there, and one that fails here will be.
-        self.assertTrue(
-            declared_inverse_is_sound(DeclaredIndexedWidget(), "rows", ["a"])
-        )
-        self.assertFalse(declared_inverse_is_sound(IndexedWidget(), "rows", ["a"]))
-
-    def test_a_declared_inverse_that_encodes_nothing_is_unsound(self):
+    def test_a_declared_inverse_that_encodes_nothing_is_reported(self):
+        # The hook's contract: what it encodes, the widget's own
+        # value_from_datadict() reads back. A declaration that does not is
+        # refused like no declaration at all, rather than believed.
         class LyingWidget(IndexedWidget):
             def value_to_datadict(self, name, value):
                 return {}
 
-        self.assertFalse(declared_inverse_is_sound(LyingWidget(), "rows", ["a"]))
+        fields = {"rows": forms.JSONField(widget=LyingWidget())}
+        values = {"rows": ["a"]}
+
+        self.assertEqual(
+            unreadable(fields, values, as_widget_data(fields, values)),
+            {"rows": ("LyingWidget", "ignored")},
+        )
 
 
 class RefuseUnreadableTest(SimpleTestCase):
