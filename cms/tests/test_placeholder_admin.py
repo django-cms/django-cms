@@ -1,5 +1,6 @@
 from unittest.mock import patch
 
+from django.contrib.auth import get_user_model
 from django.contrib.contenttypes.models import ContentType
 from django.db import connection
 from django.forms.models import model_to_dict
@@ -935,6 +936,161 @@ class PlaceholderAdminSecurityTestCase(CMSTestCase):
 
         self.assertEqual(response.status_code, 403)
         self.assertFalse(attacker_clipboard.get_plugins("en").exists())
+
+    def _get_foreign_placeholder_reference(self):
+        """Returns an editor, a placeholder they may edit, and a plugin inside
+        the placeholder reference in another user's clipboard."""
+        attacker = self._create_user(
+            "attacker",
+            is_staff=True,
+            is_superuser=False,
+            permissions=[
+                "add_link",
+                "change_link",
+                "delete_link",
+                "change_example1",
+                "change_placeholderreference",
+            ],
+        )
+        victim = self._create_user(
+            "victim", is_staff=True, is_superuser=False, permissions=["add_link"]
+        )
+        self._get_clipboard(attacker)
+        victim_clipboard = self._get_clipboard(victim)
+
+        # The victim copied a whole placeholder into their clipboard.
+        reference = add_plugin(
+            victim_clipboard, "PlaceholderPlugin", "en", name="Victim clipboard"
+        )
+        secret = add_plugin(
+            reference.placeholder_ref,
+            "LinkPlugin",
+            "en",
+            name="VictimSecretLink",
+            external_link="https://secret.example.com",
+        )
+        target = Example1.objects.create(
+            char_1="one", char_2="two", char_3="tree", char_4="four"
+        ).placeholder
+        return attacker, target, secret
+
+    def test_placeholder_reference_permission_follows_clipboard(self):
+        """The placeholder of a placeholder reference is as private as the
+        clipboard holding the reference, whatever model permissions say."""
+        attacker, _, secret = self._get_foreign_placeholder_reference()
+        inner = secret.placeholder
+        victim = get_user_model().objects.get(username="victim")
+
+        self.assertFalse(inner.has_change_permission(attacker))
+        self.assertTrue(inner.has_change_permission(victim))
+        self.assertTrue(inner.has_change_permission(self.get_superuser()))
+
+    def test_copy_plugins_from_foreign_placeholder_reference(self):
+        """Copying out of the placeholder of a reference in another user's
+        clipboard must be refused."""
+        attacker, target, secret = self._get_foreign_placeholder_reference()
+
+        endpoint = self.get_copy_plugin_uri(secret)
+        with self.login_user_context(attacker):
+            data = {
+                "source_language": "en",
+                "source_placeholder_id": secret.placeholder_id,
+                "target_language": "en",
+                "target_placeholder_id": target.pk,
+            }
+            response = self.client.post(endpoint, data)
+
+        self.assertEqual(response.status_code, 403)
+        self.assertFalse(target.get_plugins("en").exists())
+
+    def test_paste_plugin_from_foreign_placeholder_reference(self):
+        """Pasting a plugin out of the placeholder of a reference in another
+        user's clipboard must be refused."""
+        attacker, target, secret = self._get_foreign_placeholder_reference()
+
+        endpoint = self.get_move_plugin_uri(secret)
+        with self.login_user_context(attacker):
+            data = {
+                "plugin_id": secret.pk,
+                "placeholder_id": target.pk,
+                "move_a_copy": "true",
+                "target_language": "en",
+                "target_position": 1,
+            }
+            response = self.client.post(endpoint, data)
+
+        self.assertEqual(response.status_code, 403)
+        self.assertFalse(target.get_plugins("en").exists())
+
+    def test_edit_and_delete_plugin_in_foreign_placeholder_reference(self):
+        """Plugins inside a reference in another user's clipboard can neither
+        be read through the edit form nor deleted."""
+        attacker, _, secret = self._get_foreign_placeholder_reference()
+
+        with self.login_user_context(attacker):
+            response = self.client.get(self.get_change_plugin_uri(secret))
+            self.assertEqual(response.status_code, 403)
+            response = self.client.post(self.get_delete_plugin_uri(secret), {"post": "yes"})
+            self.assertEqual(response.status_code, 403)
+
+        self.assertTrue(CMSPlugin.objects.filter(pk=secret.pk).exists())
+
+    def test_paste_own_placeholder_reference(self):
+        """A user can still paste a placeholder they copied themselves."""
+        user = self.get_staff_user_with_no_permissions()
+        self.add_permission(user, "change_example1")
+        self.add_permission(user, "add_link")
+        clipboard = self._get_clipboard(user)
+        reference = add_plugin(clipboard, "PlaceholderPlugin", "en", name="My clipboard")
+        add_plugin(
+            reference.placeholder_ref,
+            "LinkPlugin",
+            "en",
+            name="A Link",
+            external_link="https://www.django-cms.org",
+        )
+        target = Example1.objects.create(
+            char_1="one", char_2="two", char_3="tree", char_4="four"
+        ).placeholder
+
+        endpoint = self.get_move_plugin_uri(reference)
+        with self.login_user_context(user):
+            data = {
+                "plugin_id": reference.pk,
+                "placeholder_id": target.pk,
+                "move_a_copy": "true",
+                "target_language": "en",
+                "target_position": 1,
+            }
+            response = self.client.post(endpoint, data)
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(target.get_plugins("en").count(), 1)
+
+    def test_check_source_of_placeholder_reference(self):
+        """Checking the source of a reference's placeholder must use the
+        reference's placeholder relation, not the plugin's own foreign key to
+        the placeholder it lives in, which carries no checks."""
+        user = self.get_staff_user_with_no_permissions()
+        self.add_permission(user, "delete_link")
+        clipboard = self._get_clipboard(user)
+        reference = add_plugin(clipboard, "PlaceholderPlugin", "en", name="My clipboard")
+        plugin = add_plugin(
+            reference.placeholder_ref,
+            "LinkPlugin",
+            "en",
+            name="A Link",
+            external_link="https://www.django-cms.org",
+        )
+
+        self.assertTrue(reference.placeholder_ref.check_source(user))
+
+        # The owner can delete a plugin in their copied placeholder
+        with self.login_user_context(user):
+            response = self.client.post(self.get_delete_plugin_uri(plugin), {"post": "yes"})
+
+        self.assertContains(response, '<div class="success"></div>')
+        self.assertFalse(CMSPlugin.objects.filter(pk=plugin.pk).exists())
 
     def test_paste_plugin_from_own_clipboard_without_source(self):
         """A user may always paste from their own clipboard.
