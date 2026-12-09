@@ -2183,6 +2183,28 @@ describe('CMS.Modal', function() {
             });
         });
 
+        it('keeps the saved state if the iframe contains a django popup response', function(done) {
+            modal.saved = true;
+            modal._loadIframe({
+                url: '/base/cms/tests/frontend/unit/html/modal_iframe_popup_response.html'
+            });
+            modal.ui.modal.find('iframe').on('load', function() {
+                expect(modal.saved).toEqual(true);
+                done();
+            });
+        });
+
+        it('treats a django popup response as saved even if no button was pressed', function(done) {
+            modal.saved = false;
+            modal._loadIframe({
+                url: '/base/cms/tests/frontend/unit/html/modal_iframe_popup_response.html'
+            });
+            modal.ui.modal.find('iframe').on('load', function() {
+                expect(modal.saved).toEqual(true);
+                done();
+            });
+        });
+
         it('resets the saved state if there is a form error loaded in the iframe', function(done) {
             modal.saved = true;
             modal._loadIframe({
