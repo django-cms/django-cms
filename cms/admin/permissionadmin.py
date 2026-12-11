@@ -171,6 +171,36 @@ class GlobalPagePermissionAdmin(admin.ModelAdmin):
             filter_copy.remove('user')
         return filter_copy
 
+    def get_queryset(self, request):
+        """Show a delegated manager only the grants within their reach.
+
+        The write path is scoped by ``_can_manage_grant``; without the same
+        boundary on the read path the changelist, the read-only change view and
+        the history would disclose the grants of every site to a manager of a
+        single one. Visible are the user's own grants and those covering only
+        sites they manage permissions on. A grant without sites applies to every
+        site, so it takes an equally unrestricted manager to see it.
+        """
+        qs = super().get_queryset(request)
+        user = request.user
+        if user.is_superuser or not get_cms_setting('PERMISSION'):
+            return qs
+
+        own = GlobalPagePermission.objects.with_user(user)
+        managing = own.filter(can_change_permissions=True)
+        if managing.filter(sites__isnull=True).exists():
+            return qs
+
+        managed_site_ids = managing.values_list('sites', flat=True)
+        in_scope = (
+            GlobalPagePermission.objects
+            .filter(sites__isnull=False)
+            .exclude(sites__in=Site.objects.exclude(pk__in=managed_site_ids))
+        )
+        # Filtering on primary keys keeps the many-to-many joins out of the
+        # changelist query, which would otherwise repeat rows.
+        return qs.filter(Q(pk__in=own.values('pk')) | Q(pk__in=in_scope.values('pk')))
+
     def get_exclude(self, request, obj=None):
         """Offer only the ``can_*`` flags the acting user may hand out.
 
