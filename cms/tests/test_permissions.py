@@ -807,6 +807,15 @@ class GlobalPagePermissionEscalationTests(CMSTestCase):
 
         self.assertEqual(self._changelist_grants(self.reload(viewer)), {own})
 
+    def test_managing_flag_without_django_permission_does_not_widen_scope(self):
+        """The CMS flag alone is no authority to manage, hence none to read."""
+        viewer = self._create_user('viewer', is_staff=True)
+        viewer.user_permissions.add(Permission.objects.get(codename='view_globalpagepermission'))
+        own = self._create_grant(viewer, sites=[], can_change_permissions=True)
+        self._create_grant(self._create_user('target', is_staff=True))
+
+        self.assertEqual(self._changelist_grants(self.reload(viewer)), {own})
+
     def test_unrestricted_manager_sees_every_grant(self):
         other_site = Site.objects.create(domain='other.example.com', name='other')
         delegate, own = self._create_delegate(sites=[])
@@ -819,7 +828,9 @@ class GlobalPagePermissionEscalationTests(CMSTestCase):
     def test_group_grant_defines_the_managed_sites(self):
         other_site = Site.objects.create(domain='other.example.com', name='other')
         manager = self._create_user('manager', is_staff=True)
-        manager.user_permissions.add(Permission.objects.get(codename='change_globalpagepermission'))
+        manager.user_permissions.add(
+            *Permission.objects.filter(codename__in=['change_globalpagepermission', 'change_page'])
+        )
         group = Group.objects.create(name='other site managers')
         manager.groups.add(group)
         group_grant = GlobalPagePermission.objects.create(group=group, can_change_permissions=True)

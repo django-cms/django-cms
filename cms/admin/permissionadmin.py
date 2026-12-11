@@ -188,6 +188,10 @@ class GlobalPagePermissionAdmin(admin.ModelAdmin):
 
         own = GlobalPagePermission.objects.with_user(user)
         managing = own.filter(can_change_permissions=True)
+        if 'can_change_permissions' not in permissions._flags_with_django_permissions(user):
+            # As on the write path, the CMS flag alone does not make a manager:
+            # it takes the Django permissions the page action requires, too.
+            managing = managing.none()
         if managing.filter(sites__isnull=True).exists():
             return qs
 
