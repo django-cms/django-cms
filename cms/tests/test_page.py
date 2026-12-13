@@ -596,6 +596,52 @@ class PagesTestCase(TransactionCMSTestCase):
         found_page = get_page_from_request(request)
         self.assertIsNotNone(found_page)
 
+    def test_get_page_from_request_prefers_request_language(self):
+        """Two pages may share a path in different languages (#9041)"""
+        for boat_first in (False, True):
+            with self.subTest(boat_first=boat_first):
+                slugs = [("boot", "stiefel"), ("boat", "boot")]
+                if boat_first:
+                    slugs.reverse()
+                pages = {}
+                for slug_en, slug_de in slugs:
+                    page = create_page(slug_en, "nav_playground.html", "en", slug=slug_en)
+                    create_page_content("de", slug_de, page, slug=slug_de)
+                    pages[slug_en] = page
+
+                with force_language("de"):
+                    request = self.get_request("/de/boot/", language="de")
+                    found_page = get_page_from_request(request)
+                    self.assertEqual(found_page, pages["boat"])
+                    self.assertEqual(found_page.get_path("en"), "boat")
+                with force_language("en"):
+                    request = self.get_request("/en/boot/", language="en")
+                    self.assertEqual(get_page_from_request(request), pages["boot"])
+
+                Page.objects.all().delete()
+
+    def test_get_page_from_request_respects_fallback_order(self):
+        """Without a url in the request language, the first fallback language wins (#9041)"""
+        languages = {
+            1: [
+                {"code": "en", "name": "English", "fallbacks": ["de", "fr"], "public": True},
+                {"code": "de", "name": "German", "fallbacks": ["en"], "public": True},
+                {"code": "fr", "name": "French", "fallbacks": [], "public": True},
+            ]
+        }
+        with self.settings(CMS_LANGUAGES=languages):
+            create_page("Old page", "nav_playground.html", "fr", slug="target")
+            german_page = create_page("Other page", "nav_playground.html", "de", slug="target")
+            create_page("German only", "nav_playground.html", "de", slug="german-only")
+
+            with force_language("en"):
+                request = self.get_request("/en/target/", language="en")
+                self.assertEqual(get_page_from_request(request), german_page)
+            with force_language("fr"):
+                # German is not a fallback for French
+                request = self.get_request("/fr/german-only/", language="fr")
+                self.assertIsNone(get_page_from_request(request))
+
     def test_page_urls(self):
         page1 = self.create_homepage("test page 1", "nav_playground.html", "en")
         page2 = create_page("test page 2", "nav_playground.html", "en", parent=page1)

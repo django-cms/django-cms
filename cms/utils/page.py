@@ -6,6 +6,7 @@ from django.utils.encoding import force_str
 from cms.constants import PAGE_USERNAME_MAX_LENGTH
 from cms.utils import get_current_site, get_language_from_request
 from cms.utils.conf import get_cms_setting
+from cms.utils.i18n import get_fallback_languages, get_language_list
 
 SUFFIX_REGEX = re.compile(r'^(.*)-(\d+)$')
 
@@ -79,6 +80,11 @@ def get_page_from_request(request, use_path=None, clean_path=None):
         an empty page slug (slug == '')
 
     The page slug can then be resolved to a Page model object
+
+    Paths are only unique per language: another page may use the same path in
+    another language. The url in the request's language wins, then the urls in
+    its fallback languages, in their configured order. If the site does not use
+    the request's language, the site's languages are tried in their order.
     """
     from cms.models import PageUrl
 
@@ -104,20 +110,28 @@ def get_page_from_request(request, use_path=None, clean_path=None):
             pass
 
     site = get_current_site(request)
+    language = get_language_from_request(request)
+    site_languages = get_language_list(site.pk)
+    if language in site_languages:
+        languages = [language, *get_fallback_languages(language, site_id=site.pk)]
+    else:
+        # Not a language of this site, so it has no fallbacks configured:
+        # consider the site's own languages.
+        languages = [language, *site_languages]
     page_urls = (
         PageUrl
         .objects
         .get_for_site(site)
-        .filter(path=path)
+        .filter(path=path, language__in=languages)
         .select_related("page", "page__site")
     )
     page_urls = list(page_urls)  # force queryset evaluation to save 1 query
-    try:
-        page = page_urls[0].page
-        if page_urls[0].language == get_language_from_request(request):
-            page.urls_cache = {url.language: url for url in page_urls}
-    except IndexError:
-        page = None
+    if not page_urls:
+        return None
+    page_url = min(page_urls, key=lambda url: languages.index(url.language))
+    page = page_url.page
+    if page_url.language == language:
+        page.urls_cache = {url.language: url for url in page_urls if url.page_id == page.pk}
     return page
 
 
