@@ -116,8 +116,8 @@ def get_page_from_request(request, use_path=None, clean_path=None):
         languages = [language, *get_fallback_languages(language, site_id=site.pk)]
     else:
         # Not a language of this site, so it has no fallbacks configured:
-        # consider the site's own languages.
-        languages = [language, *site_languages]
+        # consider only the site's own languages.
+        languages = site_languages
     page_urls = (
         PageUrl
         .objects
