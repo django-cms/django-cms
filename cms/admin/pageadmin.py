@@ -63,7 +63,7 @@ from cms.models import (
     PageUrl,
     Placeholder,
 )
-from cms.models.pagemodel import AdminCacheDict
+from cms.models.pagemodel import AdminCacheDict, _lock_homepage_site
 from cms.operations.helpers import (
     send_post_page_operation,
     send_pre_page_operation,
@@ -344,6 +344,13 @@ class PageAdmin(PageDeleteMessageMixin, admin.ModelAdmin):
         page = self.get_object(request, object_id=object_id)
 
         if page is None:
+            raise self._get_404_exception(object_id)
+
+        _lock_homepage_site(page.site_id)
+        # Another homepage selection may have committed while we waited.
+        try:
+            page.refresh_from_db()
+        except self.model.DoesNotExist:
             raise self._get_404_exception(object_id)
 
         if not self.has_change_permission(request, page):
