@@ -124,12 +124,12 @@ class PagePositionTests(CMSTestCase):
         )
 
     def test_add_sibling_first_sibling_at_root_level(self):
-        create_page("a", TEMPLATE, "en")
+        a = create_page("a", TEMPLATE, "en")
         b = create_page("b", TEMPLATE, "en")
         first = b.add_sibling(pos="first-sibling", site=b.site)
 
         roots = Page.objects.filter(parent__isnull=True).order_by("path")
-        self.assertEqual(roots.first().pk, first.pk)
+        self.assertEqual(list(roots), [first, a, b])
 
 
 @mptree_only
@@ -862,6 +862,23 @@ class MaterializedPathStaleInstanceTests(TestCase):
 
         sibling = Category.objects.get(name="s")
         self.assertEqual(sibling.parent_id, r2.pk)
+
+    def test_add_sibling_refreshes_cached_parent_after_root_shift(self):
+        root = self.mp.add_root(name="root")
+        parent = self.mp.add_child(root, name="parent")
+        child = self.mp.add_child(parent, name="child")
+        child = Category.objects.select_related("parent").get(pk=child.pk)
+
+        # The parent keeps its pk but its entire subtree gets a new prefix.
+        self.mp.add_sibling(root, position="left", name="first")
+        parent.refresh_from_db()
+        self.assertNotEqual(child.parent.path, parent.path)
+
+        sibling = self.mp.add_sibling(child, position="right", name="sibling")
+
+        self.assertEqual(child.parent.path, parent.path)
+        self.assertEqual(sibling.parent_id, parent.pk)
+        self.assertEqual(list(self.mp.children(parent)), [child, sibling])
 
     def test_move_refreshes_cached_parent_and_preserves_unsaved_fields(self):
         root = self.mp.add_root(name="root")
