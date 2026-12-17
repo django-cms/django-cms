@@ -244,7 +244,7 @@ class MaterializedPath:
         with transaction.atomic(using=self.db_alias):
             prefix = self._scoped().filter(pk=node.pk).order_by().values(
                 prefix=Substr("path", 1, self.steplen)
-            )
+            )[:1]
             root = self.roots().filter(path=models.Subquery(prefix)).select_for_update().first()
             self._refresh(node, target)
             if (
