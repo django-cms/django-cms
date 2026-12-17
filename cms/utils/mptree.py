@@ -36,7 +36,7 @@ from collections import Counter, defaultdict
 from contextlib import contextmanager
 from functools import wraps
 
-from django.db import models, router, transaction
+from django.db import IntegrityError, models, router, transaction
 from django.db.models import Case, F, Value, When
 from django.db.models.functions import Concat, Length, Substr
 
@@ -216,31 +216,38 @@ class MaterializedPath:
 
     # -- concurrency -----------------------------------------------------
 
-    def _lock_root_order(self):
-        """Serialize root slot allocation, including the first root in an empty forest."""
-        from django.contrib.contenttypes.models import ContentType
-
-        opts = self.model._meta.concrete_model._meta
-        ContentType.objects.using(self.db_alias).select_for_update().get_or_create(
-            app_label=opts.app_label, model=opts.model_name
-        )
+    def _lock_roots(self):
+        # A concurrent root insertion may have committed while we waited.
+        # Repeat until the locked set includes the newly visible roots too.
+        roots = self.roots().order_by("pk").select_for_update().values_list("pk", flat=True)
+        locked = set(roots)
+        while locked:
+            current = set(roots.all())
+            if current <= locked:
+                break
+            locked.update(current)
+        return bool(locked)
 
     @contextmanager
     def write_lock(self, node=None, *, sibling=False, target=None):
-        """Use a single root when the operation cannot change root order.
+        """Use the same root lock order for the lifetime of a transaction.
 
-        A sibling insert needs a non-root node. A move also needs its target
-        in the same tree. Moving beside the root itself changes root order.
+        A standalone operation can release a single root at commit. Inside
+        an outer transaction later operations may need other roots, so take
+        all roots in pk order from the first write. As with other tree reads,
+        planning after a lock wait assumes READ COMMITTED isolation.
         """
+        standalone = transaction.get_autocommit(using=self.db_alias)
         with transaction.atomic(using=self.db_alias):
-            if self.lock and (node is None or not self._lock_single_root(node, sibling, target)):
-                self._lock_root_order()
-                list(self.roots().order_by("pk").select_for_update().values_list("pk", flat=True))
+            if self.lock and not (
+                standalone and node is not None and self._lock_single_root(node, sibling, target)
+            ):
+                self._lock_roots()
             yield
 
     def _lock_single_root(self, node, sibling, target):
         # Recheck membership after waiting. Roll back the savepoint to release
-        # a speculative root lock before taking the forest mutex.
+        # a speculative root lock before locking all roots in order.
         with transaction.atomic(using=self.db_alias):
             prefix = self._scoped().filter(pk=node.pk).order_by().values(
                 prefix=Substr("path", 1, self.steplen)
@@ -407,12 +414,24 @@ class MaterializedPath:
 
     def add_root(self, instance=None, **attrs):
         with transaction.atomic(using=self.db_alias):
-            if self.lock:
-                self._lock_root_order()
-            step = self._last_root_step() + 1
-            return self._materialise(
-                instance, attrs, path=self.segment(step), depth=1, parent=None
-            )
+            if not self.lock or self._lock_roots():
+                return self._append_root(instance, attrs)
+            # There is no root to lock yet. Only retry if a competing
+            # first insert won the unique path while we were saving.
+            try:
+                with transaction.atomic(using=self.db_alias):
+                    return self._materialise(
+                        instance, attrs, path=self.segment(1), depth=1, parent=None
+                    )
+            except IntegrityError:
+                if not self._lock_roots():
+                    raise
+            return self._append_root(instance, attrs)
+
+    def _append_root(self, instance, attrs):
+        return self._materialise(
+            instance, attrs, path=self.segment(self._last_root_step() + 1), depth=1, parent=None
+        )
 
     def add_child(self, parent, position="last-child", instance=None, **attrs):
         with self.write_lock(parent):
@@ -437,6 +456,8 @@ class MaterializedPath:
         return node
 
     def add_sibling(self, node, position="last-sibling", instance=None, **attrs):
+        if position is None:
+            position = "last-sibling"
         with self.write_lock(node, sibling=True):
             return self._add_sibling(node, position, instance, attrs)
 
@@ -793,7 +814,8 @@ def get_tree_base() -> type:
 
 def _delete_by_parent(queryset):
     """Cascade via the parent FK and decrement surviving parents on the same alias."""
-    rows = list(queryset.values_list("pk", "parent_id"))
+    # Joins can return a page more than once, but it is deleted only once.
+    rows = set(queryset.values_list("pk", "parent_id"))
     deleted = {pk for pk, _ in rows}
     lost = Counter(
         parent_id for _, parent_id in rows
