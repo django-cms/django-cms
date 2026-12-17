@@ -239,10 +239,15 @@ class MaterializedPath:
         """
         standalone = transaction.get_autocommit(using=self.db_alias)
         with transaction.atomic(using=self.db_alias):
-            if self.lock and not (
-                standalone and node is not None and self._lock_single_root(node, sibling, target)
-            ):
-                self._lock_roots()
+            # The single-root check already refreshed the caller's instances
+            # under the lock. Only re-read if we took the fallback path.
+            single_root = (
+                self.lock and standalone and node is not None and self._lock_single_root(node, sibling, target)
+            )
+            if not single_root:
+                if self.lock:
+                    self._lock_roots()
+                self._refresh(node, target)
             yield
 
     def _lock_single_root(self, node, sibling, target):
@@ -273,9 +278,26 @@ class MaterializedPath:
         from those values rewrites the wrong rows. Only the tree columns are
         reloaded, so unsaved edits the caller made to other fields survive.
         """
-        for instance in instances:
-            if instance is not None and instance.pk is not None:
-                instance.refresh_from_db(using=self.db_alias, fields=TREE_FIELDS)
+        saved = [obj for obj in instances if obj is not None and obj.pk is not None]
+        if not saved:
+            return
+        if len(saved) == 1:
+            saved[0].refresh_from_db(using=self.db_alias, fields=TREE_FIELDS)
+            return
+
+        # Fetch both sides of a move together. Invalidate the cached parent
+        # even when its id is unchanged: its path may have been renumbered.
+        rows = self.model._base_manager.using(self.db_alias).filter(
+            pk__in=[obj.pk for obj in saved]
+        ).order_by().values_list("pk", *TREE_FIELDS)
+        by_pk = {pk: fields for pk, *fields in rows}
+        parent = self.model._meta.get_field("parent")
+        for obj in saved:
+            if obj.pk not in by_pk:
+                raise self.model.DoesNotExist(f"{self.model._meta.label} with pk={obj.pk} no longer exists.")
+            obj.path, obj.depth, obj.numchild, obj.parent_id = by_pk[obj.pk]
+            if parent.is_cached(obj):
+                parent.delete_cached_value(obj)
 
     # -- low-level subtree rewrite --------------------------------------
 
@@ -290,19 +312,15 @@ class MaterializedPath:
         qs = self._scoped().filter(path__startswith=old_prefix)
         self._ensure_path_fits(new_prefix)
         prefix_growth = len(new_prefix) - len(old_prefix)
-        if prefix_growth > 0:
-            # The subtree moves deeper (or is being parked under a longer
-            # placeholder prefix): every descendant path grows by the same
-            # amount, so the deepest one decides whether the whole rewrite
-            # fits. One aggregate query, only on the branch that can overflow.
-            longest = (
-                qs.annotate(_mptree_path_length=Length("path"))
-                .order_by("-_mptree_path_length")
-                .values_list("_mptree_path_length", flat=True)
-                .first()
-            )
-            if longest is not None:
-                self._ensure_path_length_fits(longest + prefix_growth)
+        if prefix_growth > 0 and self.path_max_length is not None:
+            # Every path grows by the same amount. Stop at the first path
+            # that would overflow instead of sorting the whole subtree.
+            limit = self.path_max_length - prefix_growth
+            if qs.alias(_mptree_length=Length("path")).filter(_mptree_length__gt=limit).exists():
+                raise TreePathOverflow(
+                    f"Subtree exceeds the {self.path_max_length}-character limit "
+                    f"for {self.model._meta.label}.path."
+                )
         update = {"path": Concat(Value(new_prefix), Substr("path", len(old_prefix) + 1))}
         if depth_delta:
             update["depth"] = F("depth") + depth_delta
@@ -438,7 +456,6 @@ class MaterializedPath:
             return self._add_child(parent, position, instance, attrs)
 
     def _add_child(self, parent, position, instance, attrs):
-        self._refresh(parent)
         step = self._last_child_step(parent.path, parent.depth) + 1
         node = self._materialise(
             instance,
@@ -462,7 +479,6 @@ class MaterializedPath:
             return self._add_sibling(node, position, instance, attrs)
 
     def _add_sibling(self, node, position, instance, attrs):
-        self._refresh(node)
         parent = node.parent
         if parent is None:
             if position == "last-sibling":
@@ -525,7 +541,6 @@ class MaterializedPath:
             return self._move(node, target, pos)
 
     def _move(self, node, target, pos):
-        self._refresh(node, target)
         old_parent_id = node.parent_id
 
         relative_to_sibling = pos in ("left", "right")

@@ -9,18 +9,17 @@ Guardrail + functional tests for the swappable tree backend.
 * ``PageTreeBackendTests`` and ``PageQuerySetDeleteTests`` are ordinary
   page-tree tests covering build, query, move and delete.
 
-The whole module only runs under the mptree backend::
+Run the driver tests with mptree and the comparison with treebeard so that
+Category.move() and Category.fix_tree() exercise the actual treebeard API::
 
     CMS_TREE_BACKEND=mptree python manage.py test cms.tests.test_mptree_backend
-
-Under treebeard it is skipped: those code paths belong to treebeard, are covered
-by the rest of the suite, and holding treebeard to this module's expectations
-means asserting on upstream behaviour we cannot fix.
+    CMS_TREE_BACKEND=treebeard python manage.py test cms.tests.test_mptree_backend.MPTreeBenchmark
 """
 import os
 import time
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
+from statistics import median
 from threading import Barrier, Event
 from unittest import skipIf
 from unittest.mock import patch
@@ -864,6 +863,23 @@ class MaterializedPathStaleInstanceTests(TestCase):
         sibling = Category.objects.get(name="s")
         self.assertEqual(sibling.parent_id, r2.pk)
 
+    def test_move_refreshes_cached_parent_and_preserves_unsaved_fields(self):
+        root = self.mp.add_root(name="root")
+        node = self.mp.add_child(root, name="node")
+        target = self.mp.add_child(root, name="target")
+        target = Category.objects.select_related("parent").get(pk=target.pk)
+        old_path = target.parent.path
+        self.mp.add_sibling(root, position="left", name="another")
+        node.name = "unsaved node"
+        target.name = "unsaved target"
+
+        self.mp.move(node, target, "last-child")
+
+        self.assertNotEqual(target.parent.path, old_path)
+        self.assertEqual(target.parent.path, root.path)
+        self.assertEqual(node.parent.pk, target.pk)
+        self.assertEqual((node.name, target.name), ("unsaved node", "unsaved target"))
+
     def test_refresh_keeps_unsaved_edits_to_other_fields(self):
         # Only the tree columns are re-read, so a caller that set a field and
         # then built structure does not silently lose the edit.
@@ -1254,65 +1270,78 @@ class MPTreeInvariantTests(TestCase):
         )
 
 
-@mptree_only
-@skipIf(
-    os.environ.get("GITHUB_ACTIONS") == "true",
-    "Benchmark is too slow for CI -- run locally instead.",
-)
+@skipIf(not issubclass(Category, MP_Node), "Run the comparison with CMS_TREE_BACKEND=treebeard")
+@skipIf(os.environ.get("GITHUB_ACTIONS") == "true", "Run benchmarks locally")
 class MPTreeBenchmark(TransactionTestCase):
-    """Timing only -- prints results, asserts correctness of the big move."""
+    """Time both orders on fresh fixtures and compare all stored tree fields."""
 
-    def test_benchmark_move_and_rebuild(self):
+    def _compare(self, label, setup, run):
+        timings = {"treebeard": [], "mptree": []}
+        expected = None
+        for _ in range(int(os.environ.get("MPTREE_BENCH_PAIRS", "1"))):
+            for order in (list(timings), list(reversed(timings))):
+                for backend in order:
+                    Category.objects.all().delete()
+                    fixture = setup()
+                    start = time.perf_counter()
+                    run(backend, *fixture)
+                    timings[backend].append((time.perf_counter() - start) * 1000)
+                    rows = list(Category.objects.order_by("pk").values_list(
+                        "pk", "parent_id", "path", "depth", "numchild"
+                    ))
+                    if expected is None:
+                        expected = rows
+                    else:
+                        self.assertEqual(rows, expected)
+        print(f"\n{label}")
+        for backend, samples in timings.items():
+            print(f"  {backend}: median {median(samples):.2f} ms, samples {[round(t, 2) for t in samples]}")
+
+    @staticmethod
+    def _move(backend, mp, node, target, position):
+        if backend == "treebeard":
+            # Treebeard maintains paths but does not know about the parent FK.
+            with transaction.atomic():
+                node.move(target, position)
+                Category.objects.filter(pk=node.pk).update(parent_id=target.pk)
+        else:
+            mp.move(node, target, position)
+
+    def test_benchmark_move(self):
         n = int(os.environ.get("MPTREE_BENCH_N", "10000"))
-        fanout = 5
 
-        # ----- subtree move on identical 10k trees -----------------------
-        mp = build_bulk(n, fanout)
-        node = Category.objects.get(pk=2)        # a root's first child
-        target = Category.objects.get(pk=6)      # a disjoint sibling branch
-        subtree_size = mp.descendants(node).count() + 1
+        def setup():
+            mp = build_bulk(n)
+            return mp, Category.objects.get(pk=2), Category.objects.get(pk=6), "last-child"
 
-        t0 = time.perf_counter()
-        node.move(target, "last-child")          # treebeard
-        tb_move = time.perf_counter() - t0
-
-        Category.objects.all().delete()
-        mp = build_bulk(n, fanout)
+        self._compare(f"Subtree move, n={n}", setup, self._move)
         node = Category.objects.get(pk=2)
-        target = Category.objects.get(pk=6)
-
-        t0 = time.perf_counter()
-        mp.move(node, target, "last-child")      # prototype (single UPDATE)
-        mp_move = time.perf_counter() - t0
-
-        # correctness of the prototype move at scale
-        node.refresh_from_db()
-        self.assertEqual(node.parent_id, target.pk)
+        self.assertEqual(node.parent_id, 6)
+        self.assertTrue(node.path.startswith(Category.objects.get(pk=6).path))
         self.assertEqual(Category.objects.count(), n)
 
-        # ----- full rebuild / fix_tree ----------------------------------
-        t0 = time.perf_counter()
-        Category.fix_tree()                      # treebeard
-        tb_fix = time.perf_counter() - t0
+    def test_benchmark_rebuild(self):
+        n = int(os.environ.get("MPTREE_BENCH_N", "10000"))
 
-        t0 = time.perf_counter()
-        mp.rebuild()                             # prototype
-        mp_rebuild = time.perf_counter() - t0
+        def setup():
+            mp = build_bulk(n)
+            # Leave a gap under the root on each fresh copy of the tree.
+            mp.move(Category.objects.get(pk=2), Category.objects.get(pk=6), "last-child")
+            return (mp,)
 
-        print(
-            f"\n[mptree benchmark] n={n}, moved subtree={subtree_size} nodes\n"
-            f"  move    treebeard={tb_move*1000:8.1f} ms   prototype={mp_move*1000:8.1f} ms\n"
-            f"  rebuild fix_tree ={tb_fix*1000:8.1f} ms   prototype={mp_rebuild*1000:8.1f} ms"
-        )
+        def rebuild(backend, mp):
+            if backend == "treebeard":
+                Category.fix_tree(fix_paths=True)
+            else:
+                mp.rebuild()
+
+        self._compare(f"Path repair, n={n}", setup, rebuild)
+        self.assertEqual(Category.objects.get(pk=3).path, "00010001")
 
     def test_benchmark_mid_insert(self):
-        # Worst case for _layout: a `first-child` move into a *wide* sibling
-        # group, which renumbers every existing sibling (unlike the last-child
-        # fast path, a single statement). Exercises the no-park shift.
         width = int(os.environ.get("MPTREE_BENCH_WIDTH", "2000"))
 
         def build():
-            Category.objects.all().delete()
             mp = MaterializedPath(Category)
             objs = [Category(pk=1, name="root", path=mp.segment(1), depth=1, numchild=width)]
             pk = 2
@@ -1329,27 +1358,9 @@ class MPTreeBenchmark(TransactionTestCase):
             x = pk
             objs.append(Category(pk=pk, name="X", path=mp.segment(2) + mp.segment(1), depth=2, parent_id=root2))
             Category.objects.bulk_create(objs, batch_size=1000)
-            return mp, x
+            return mp, Category.objects.get(pk=x), Category.objects.get(pk=1), "first-child"
 
-        _, x_pk = build()
-        root = Category.objects.get(pk=1)
-        x = Category.objects.get(pk=x_pk)
-        t0 = time.perf_counter()
-        x.move(root, "first-child")              # treebeard
-        tb = time.perf_counter() - t0
-
-        mp, x_pk = build()
-        root = Category.objects.get(pk=1)
-        x = Category.objects.get(pk=x_pk)
-        t0 = time.perf_counter()
-        mp.move(x, root, "first-child")          # prototype (_layout, no-park shift)
-        mp_t = time.perf_counter() - t0
-
-        x.refresh_from_db()
+        self._compare(f"First child, width={width}", build, self._move)
+        x = Category.objects.get(name="X")
         self.assertEqual(x.parent_id, 1)
-        self.assertEqual(mp.children(root).first().pk, x_pk)  # X is now first child
-
-        print(
-            f"\n[mptree mid-insert] first-child move into width={width} sibling group\n"
-            f"  move    treebeard={tb*1000:8.1f} ms   prototype={mp_t*1000:8.1f} ms"
-        )
+        self.assertEqual(x.path, "00010001")
