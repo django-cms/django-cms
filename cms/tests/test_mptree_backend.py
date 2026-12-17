@@ -21,11 +21,11 @@ import os
 import time
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
-from threading import Event
+from threading import Barrier, Event
 from unittest import skipIf
 from unittest.mock import patch
 
-from django.db import close_old_connections, transaction
+from django.db import DatabaseError, close_old_connections, connection, transaction
 from django.test import SimpleTestCase, TestCase, TransactionTestCase, skipUnlessDBFeature
 from treebeard.mp_tree import MP_Node
 
@@ -115,7 +115,7 @@ class PagePositionTests(CMSTestCase):
         a = create_page("a", TEMPLATE, "en")
         b = create_page("b", TEMPLATE, "en")
         create_page("right-of-a", TEMPLATE, "en", parent=a, position="right")
-        create_page("left-of-b", TEMPLATE, "en", parent=b, position="left")
+        create_page("left-of-b", TEMPLATE, "en", parent=self.reload(b), position="left")
         create_page("left-of-a", TEMPLATE, "en", parent=a, position="left")
 
         roots = Page.objects.filter(parent__isnull=True).order_by("path")
@@ -327,6 +327,15 @@ class PageQuerySetDeleteTests(CMSTestCase):
         )
         root.refresh_from_db()
         self.assertEqual(root.numchild, 1)
+
+    def test_joined_delete_counts_each_child_once(self):
+        root, a, b, a1, a2 = self._tree()
+        pages = Page.objects.filter(children__in=[a1, a2])
+        self.assertEqual(list(pages.values_list("pk", flat=True)), [a.pk, a.pk])
+        pages.delete()
+        root.refresh_from_db()
+        self.assertEqual(root.numchild, 1)
+        self.assertEqual(list(root.get_children()), [b])
 
     def test_delete_several_children_of_one_parent(self):
         # Two children of the same parent in a single call -> numchild must drop
@@ -564,6 +573,12 @@ class MaterializedPathDriverTests(TestCase):
             ["r3c1"],
         )
 
+    def test_root_sibling_none_appends(self):
+        first = self.mp.add_root(name="first")
+        second = self.mp.add_root(name="second")
+        new = first.add_sibling(pos=None, name="new")
+        self.assertEqual(list(self.mp.roots()), [first, second, new])
+
     def test_root_insert_stops_at_gap(self):
         first = self.mp.add_root(name="first")
         gap = self.mp.add_root(name="gap")
@@ -593,7 +608,8 @@ class MaterializedPathDriverTests(TestCase):
         last = self.mp.add_root(name="last")
         Category.objects.filter(pk=gap.pk).delete()
         with patch.object(self.mp, "_reprefix", wraps=self.mp._reprefix) as rewrite:
-            self.mp.add_sibling(last, position="right", name="new")
+            new = self.mp.add_sibling(last, position="right", name="new")
+        self.assertEqual(list(self.mp.roots()), [first, last, new])
         rewrite.assert_not_called()
         first.refresh_from_db()
         last.refresh_from_db()
@@ -729,7 +745,9 @@ class MaterializedPathOverflowTests(TestCase):
                         depth=depth, parent=parent, numchild=0,
                     )
                 old_suffix = parent.path[self.mp.steplen:]
-                self.mp.add_sibling(first, position=position, name="new")
+                new = self.mp.add_sibling(first, position=position, name="new")
+                expected = [first, new, root] if position == "right" else [new, first, root]
+                self.assertEqual(list(self.mp.roots()), expected)
                 root.refresh_from_db()
                 parent.refresh_from_db()
                 self.assertEqual(parent.path, root.path + old_suffix)
@@ -857,29 +875,66 @@ class MaterializedPathStaleInstanceTests(TestCase):
 
 @mptree_only
 class MaterializedPathConcurrencyTests(TransactionTestCase):
+    @skipUnlessDBFeature("has_select_for_update_nowait")
+    def test_outer_transaction_locks_roots_before_local_then_forest_write(self):
+        mp = MaterializedPath(Category)
+        first = mp.add_root(name="first")
+        second = mp.add_root(name="second")
+
+        def lock_first():
+            try:
+                with transaction.atomic():
+                    Category.objects.select_for_update(nowait=True).get(pk=first.pk)
+            finally:
+                close_old_connections()
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            with transaction.atomic():
+                mp.add_child(second, name="child")
+                with self.assertRaises(DatabaseError):
+                    pool.submit(lock_first).result(timeout=5)
+                mp.add_sibling(second, position="left", name="middle")
+        self.assertEqual(list(mp.roots().values_list("name", flat=True)), ["first", "middle", "second"])
+
     @skipUnlessDBFeature("has_select_for_update")
-    def test_independent_root_writes_can_overlap(self):
+    def test_concurrent_first_root_allocation(self):
+        barrier = Barrier(2, timeout=5)
+
+        def insert(name):
+            mp = MaterializedPath(Category)
+            save = mp._materialise
+
+            def simultaneous_save(*args, **kwargs):
+                if kwargs["path"] == mp.segment(1):
+                    barrier.wait()
+                return save(*args, **kwargs)
+
+            try:
+                with patch.object(mp, "_materialise", simultaneous_save):
+                    return mp.add_root(name=name)
+            finally:
+                close_old_connections()
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            roots = list(pool.map(insert, ["a", "b"]))
+        self.assertEqual(sorted(root.path for root in roots), ["0001", "0002"])
+
+    @skipUnlessDBFeature("has_select_for_update")
+    def test_standalone_child_inserts_in_different_roots_can_overlap(self):
         mp = MaterializedPath(Category)
         first = mp.add_root(name="first")
         second = mp.add_root(name="second")
 
         def insert():
             try:
-                other = MaterializedPath(Category)
-                child = other.add_child(second, name="b")
-                sibling = other.add_sibling(child, position="left", name="c")
-                other.move(sibling, child)
-                other.add_root(name="third")
+                MaterializedPath(Category).add_child(second, name="b")
             finally:
                 close_old_connections()
 
         with ThreadPoolExecutor(max_workers=1) as pool:
-            with transaction.atomic():
-                mp.add_child(first, name="a")
+            with mp.write_lock(first):
                 pool.submit(insert).result(timeout=5)
         self.assertEqual(list(mp.children(second).values_list("name", flat=True)), ["b"])
-        self.assertEqual(Category.objects.get(name="c").parent.name, "b")
-        self.assertEqual(mp.roots().count(), 3)
 
     @skipUnlessDBFeature("has_select_for_update")
     def test_descendant_insert_waits_for_root_relayout(self):
@@ -892,9 +947,14 @@ class MaterializedPathConcurrencyTests(TransactionTestCase):
         def insert():
             close_old_connections()
             try:
-                attempted.set()
+                def observe_lock(execute, sql, params, many, context):
+                    if "FOR UPDATE" in sql.upper():
+                        attempted.set()
+                    return execute(sql, params, many, context)
+
                 # Deliberately pass the instance loaded before the relayout.
-                MaterializedPath(Category).add_child(child, name="grandchild")
+                with connection.execute_wrapper(observe_lock):
+                    MaterializedPath(Category).add_child(child, name="grandchild")
                 finished.set()
             finally:
                 close_old_connections()
@@ -908,6 +968,7 @@ class MaterializedPathConcurrencyTests(TransactionTestCase):
             future.result(timeout=10)
         child.refresh_from_db()
         grandchild = Category.objects.get(name="grandchild")
+        self.assertTrue(child.path.startswith(root.path))
         self.assertEqual(grandchild.parent_id, child.pk)
         self.assertTrue(grandchild.path.startswith(child.path))
         self.assertEqual(child.numchild, 1)
