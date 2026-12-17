@@ -755,6 +755,29 @@ Add the library files from `GitHub ojii/unihandecode.js tree/dist <https://githu
 More documentation is available on `unihandecode.js' Read the Docs <https://unihandecodejs.readthedocs.io/>`_.
 
 
+.. setting:: CMS_TREE_BACKEND
+
+CMS_TREE_BACKEND
+================
+
+default
+    ``"mptree"``
+
+Selects the page tree backend. The available values are ``"mptree"`` and
+``"treebeard"``.
+
+.. note::
+
+    On MySQL, ``mptree`` requires the ``READ COMMITTED`` transaction isolation
+    level. Django uses this level by default. With ``REPEATABLE READ``, a
+    transaction can still see outdated page paths after waiting for another
+    transaction to finish moving pages.
+
+    If you changed the isolation level, set ``"isolation_level"`` to
+    ``"read committed"`` in the ``OPTIONS`` dictionary for the database
+    that stores your pages.
+
+
 .. setting:: CMS_DEFAULT_IN_NAVIGATION
 
 CMS_DEFAULT_IN_NAVIGATION

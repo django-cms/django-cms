@@ -9,20 +9,23 @@ Guardrail + functional tests for the swappable tree backend.
 * ``PageTreeBackendTests`` and ``PageQuerySetDeleteTests`` are ordinary
   page-tree tests covering build, query, move and delete.
 
-The whole module only runs under the mptree backend::
+Run the driver tests with mptree and the comparison with treebeard so that
+Category.move() and Category.fix_tree() exercise the actual treebeard API::
 
     CMS_TREE_BACKEND=mptree python manage.py test cms.tests.test_mptree_backend
-
-Under treebeard it is skipped: those code paths belong to treebeard, are covered
-by the rest of the suite, and holding treebeard to this module's expectations
-means asserting on upstream behaviour we cannot fix.
+    CMS_TREE_BACKEND=treebeard python manage.py test cms.tests.test_mptree_backend.MPTreeBenchmark
 """
 import os
 import time
 from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
+from statistics import median
+from threading import Barrier, Event
 from unittest import skipIf
+from unittest.mock import patch
 
-from django.test import SimpleTestCase, TestCase, TransactionTestCase
+from django.db import DatabaseError, close_old_connections, connection, transaction
+from django.test import SimpleTestCase, TestCase, TransactionTestCase, skipUnlessDBFeature
 from treebeard.mp_tree import MP_Node
 
 from cms.api import create_page
@@ -86,6 +89,47 @@ class TreeFieldParityTests(SimpleTestCase):
         from cms.models import Page
 
         self.assertNotIn("treebeard", type(Page.objects).__module__)
+
+
+class PagePositionTests(CMSTestCase):
+    """Inserting pages lands them where requested, on either tree backend."""
+
+    def test_create_page_positions(self):
+        root = create_page("root", TEMPLATE, "en")
+        a = create_page("a", TEMPLATE, "en", parent=root)
+        b = create_page("b", TEMPLATE, "en", parent=root)
+        create_page("first", TEMPLATE, "en", parent=root, position="first-child")
+        # For "left" and "right", ``parent`` is the sibling to insert next to.
+        # Treebeard plans from the in-memory path, so pass fresh instances.
+        create_page("right-of-a", TEMPLATE, "en", parent=self.reload(a), position="right")
+        create_page("left-of-b", TEMPLATE, "en", parent=self.reload(b), position="left")
+
+        children = Page.objects.filter(parent=root).order_by("path")
+        self.assertEqual(
+            [child.get_title("en") for child in children],
+            ["first", "a", "right-of-a", "left-of-b", "b"],
+        )
+
+    def test_create_page_positions_at_root_level(self):
+        a = create_page("a", TEMPLATE, "en")
+        b = create_page("b", TEMPLATE, "en")
+        create_page("right-of-a", TEMPLATE, "en", parent=a, position="right")
+        create_page("left-of-b", TEMPLATE, "en", parent=self.reload(b), position="left")
+        create_page("left-of-a", TEMPLATE, "en", parent=a, position="left")
+
+        roots = Page.objects.filter(parent__isnull=True).order_by("path")
+        self.assertEqual(
+            [root.get_title("en") for root in roots],
+            ["left-of-a", "a", "right-of-a", "left-of-b", "b"],
+        )
+
+    def test_add_sibling_first_sibling_at_root_level(self):
+        create_page("a", TEMPLATE, "en")
+        b = create_page("b", TEMPLATE, "en")
+        first = b.add_sibling(pos="first-sibling", site=b.site)
+
+        roots = Page.objects.filter(parent__isnull=True).order_by("path")
+        self.assertEqual(roots.first().pk, first.pk)
 
 
 @mptree_only
@@ -283,6 +327,15 @@ class PageQuerySetDeleteTests(CMSTestCase):
         root.refresh_from_db()
         self.assertEqual(root.numchild, 1)
 
+    def test_joined_delete_counts_each_child_once(self):
+        root, a, b, a1, a2 = self._tree()
+        pages = Page.objects.filter(children__in=[a1, a2])
+        self.assertEqual(list(pages.values_list("pk", flat=True)), [a.pk, a.pk])
+        pages.delete()
+        root.refresh_from_db()
+        self.assertEqual(root.numchild, 1)
+        self.assertEqual(list(root.get_children()), [b])
+
     def test_delete_several_children_of_one_parent(self):
         # Two children of the same parent in a single call -> numchild must drop
         # by two, not by one.
@@ -377,10 +430,7 @@ class PageQuerySetDeleteTests(CMSTestCase):
 
         self.assertEqual(Page.objects.count(), 5)
 
-    def test_page_instance_delete_builds_on_delete_fast(self):
-        # Page.delete() is the real caller: it drops the subtree with
-        # delete_fast and then decrements the parent itself -- exactly once,
-        # no matter how large the subtree.
+    def test_page_instance_delete_decrements_parent_once(self):
         root, a, b, a1, a2 = self._tree()
 
         a.refresh_from_db()
@@ -444,16 +494,125 @@ class MaterializedPathDriverTests(TestCase):
         self.mp.add_sibling(b, position="left", name="s_left")
         self.mp.add_sibling(b, position="first-sibling", name="s_first")
 
-        # root siblings -> parent-None branch (last + left/no-op)
+        # root siblings -> parent-None branch (last + left)
         self.mp.add_sibling(r, name="r2")
         self.mp.add_sibling(r, position="left", name="r3")
+        self.assertEqual(list(self.mp.roots().values_list("name", flat=True)), ["r3", "r", "r2"])
 
+        self.assertEqual(
+            list(self.mp.children(r).values_list("name", flat=True)),
+            ["s_first", "a", "s_right", "s_left", "b", "s_last"],
+        )
         self.assertEqual(self.mp.roots().count(), 3)
         self.assertEqual(Category.objects.count(), 9)
         # every node still has a path correctly nested under its parent
         for cat in Category.objects.all():
             if cat.parent_id:
                 self.assertTrue(cat.path.startswith(cat.parent.path))
+
+    def _root_subtrees(self):
+        """Each root's name, step and subtree as (name, path suffix, depth, numchild, parent)."""
+        out = []
+        for root in self.mp.roots():
+            rows = []
+            for cat in self.mp.tree(root).exclude(pk=root.pk).order_by("path"):
+                self.assertTrue(cat.path.startswith(root.path), cat.name)
+                rows.append(
+                    (cat.name, cat.path[len(root.path) :], cat.depth, cat.numchild, cat.parent.name)
+                )
+            out.append((root.name, self.mp._str2int(root.path), rows))
+        return out
+
+    def _build_roots_with_descendants(self):
+        # Three roots with children two levels deep, and a gap in the root
+        # steps (step 2 is deleted), so the relayout has to move whole subtrees.
+        r1 = self.mp.add_root(name="r1")
+        c1 = self.mp.add_child(r1, name="r1c1")
+        self.mp.add_child(c1, name="r1c1g1")
+        self.mp.add_child(c1, name="r1c1g2")
+        self.mp.add_child(r1, name="r1c2")
+        gap = self.mp.add_root(name="gap")
+        r3 = self.mp.add_root(name="r3")
+        c3 = self.mp.add_child(r3, name="r3c1")
+        self.mp.add_child(c3, name="r3c1g1")
+        Category.objects.filter(pk=gap.pk).delete()
+        self.assertEqual([self.mp._str2int(x.path) for x in self.mp.roots()], [1, 3])
+        return r1, r3
+
+    def _assert_roots(self, names, before):
+        after = self._root_subtrees()
+        self.assertEqual([name for name, _, _ in after], names)
+        # This fixture consumes its single gap with the shifted first root.
+        self.assertEqual([step for _, step, _ in after], list(range(1, len(names) + 1)))
+        # descendants carry the new root prefix, and numchild/parent are unchanged
+        by_name = {name: rows for name, _, rows in after}
+        for name, rows in before.items():
+            self.assertEqual(by_name[name], rows)
+
+    def test_add_sibling_left_of_root_with_descendants(self):
+        r1, r3 = self._build_roots_with_descendants()
+        before = {name: rows for name, _, rows in self._root_subtrees()}
+        self.mp.add_sibling(r1, position="left", name="new")
+        self._assert_roots(["new", "r1", "r3"], before)
+        # the caller's instances follow their rows
+        self.assertEqual(r1.path, Category.objects.get(pk=r1.pk).path)
+        self.assertEqual(
+            sorted(self.mp.descendants(r1).values_list("name", flat=True)),
+            ["r1c1", "r1c1g1", "r1c1g2", "r1c2"],
+        )
+
+    def test_add_sibling_first_sibling_of_root_with_descendants(self):
+        r1, r3 = self._build_roots_with_descendants()
+        before = {name: rows for name, _, rows in self._root_subtrees()}
+        self.mp.add_sibling(r3, position="first-sibling", name="new")
+        self._assert_roots(["new", "r1", "r3"], before)
+        self.assertEqual(r3.path, Category.objects.get(pk=r3.pk).path)
+        self.assertEqual(
+            list(self.mp.children(r3).values_list("name", flat=True)),
+            ["r3c1"],
+        )
+
+    def test_root_sibling_none_appends(self):
+        first = self.mp.add_root(name="first")
+        second = self.mp.add_root(name="second")
+        new = first.add_sibling(pos=None, name="new")
+        self.assertEqual(list(self.mp.roots()), [first, second, new])
+
+    def test_root_insert_stops_at_gap(self):
+        first = self.mp.add_root(name="first")
+        gap = self.mp.add_root(name="gap")
+        last = self.mp.add_root(name="last")
+        Category.objects.filter(pk=gap.pk).delete()
+        original_last_path = last.path
+        with patch.object(self.mp, "_reprefix", wraps=self.mp._reprefix) as rewrite:
+            self.mp.add_sibling(first, position="left", name="new")
+        self.assertEqual(rewrite.call_count, 1)
+        last.refresh_from_db()
+        self.assertEqual(last.path, original_last_path)
+        self.assertEqual(list(self.mp.roots().values_list("name", flat=True)), ["new", "first", "last"])
+
+    def test_root_insert_right_reuses_gap(self):
+        first = self.mp.add_root(name="first")
+        gap = self.mp.add_root(name="gap")
+        self.mp.add_root(name="last")
+        Category.objects.filter(pk=gap.pk).delete()
+        with patch.object(self.mp, "_reprefix", wraps=self.mp._reprefix) as rewrite:
+            new = self.mp.add_sibling(first, position="right", name="new")
+        rewrite.assert_not_called()
+        self.assertEqual(new.path, self.mp.segment(2))
+
+    def test_root_insert_preserves_unrelated_gaps(self):
+        first = self.mp.add_root(name="first")
+        gap = self.mp.add_root(name="gap")
+        last = self.mp.add_root(name="last")
+        Category.objects.filter(pk=gap.pk).delete()
+        with patch.object(self.mp, "_reprefix", wraps=self.mp._reprefix) as rewrite:
+            new = self.mp.add_sibling(last, position="right", name="new")
+        self.assertEqual(list(self.mp.roots()), [first, last, new])
+        rewrite.assert_not_called()
+        first.refresh_from_db()
+        last.refresh_from_db()
+        self.assertEqual([first.path, last.path], [self.mp.segment(1), self.mp.segment(3)])
 
     def test_move_left_and_right_into_middle(self):
         r = self.mp.add_root(name="r")
@@ -567,6 +726,45 @@ class MaterializedPathOverflowTests(TestCase):
             name=name, path=self.mp.segment(9) * depth, depth=depth, numchild=0
         )
 
+    def test_root_insertion_at_maximum_depth_never_parks(self):
+        for position in ("left", "right", "first-sibling"):
+            with self.subTest(position=position):
+                Category.objects.all().delete()
+                first = self.mp.add_root(name="first")
+                root = Category.objects.create(
+                    pk=100000, name="deep-root", path=self.mp.segment(2), depth=1, numchild=0
+                )
+                # A large pk made the former ~pk~ parking prefix longer than
+                # a root step. A real parent chain reaches the path ceiling.
+                parent = root
+                for depth in range(2, self.max_depth + 1):
+                    parent = Category.objects.create(
+                        pk=100000 + depth, name=f"d{depth}",
+                        path=root.path + self.mp.segment(1) * (depth - 1),
+                        depth=depth, parent=parent, numchild=0,
+                    )
+                old_suffix = parent.path[self.mp.steplen:]
+                new = self.mp.add_sibling(first, position=position, name="new")
+                expected = [first, new, root] if position == "right" else [new, first, root]
+                self.assertEqual(list(self.mp.roots()), expected)
+                root.refresh_from_db()
+                parent.refresh_from_db()
+                self.assertEqual(parent.path, root.path + old_suffix)
+                self.assertLessEqual(len(parent.path), self.mp.path_max_length)
+
+    def test_root_insertion_uses_gap_when_last_step_is_full(self):
+        mp = MaterializedPath(Category, steplen=1, alphabet="0123")
+        first = mp.add_root(name="first")
+        gap = mp.add_root(name="gap")
+        mp.add_root(name="last")
+        Category.objects.filter(pk=gap.pk).delete()
+        mp.add_sibling(first, position="left", name="new")
+        self.assertEqual(list(mp.roots().values_list("name", flat=True)), ["new", "first", "last"])
+        before = list(mp.roots().values_list("pk", "path"))
+        with self.assertRaises(TreePathOverflow):
+            mp.add_sibling(first, position="left", name="overflow")
+        self.assertEqual(list(mp.roots().values_list("pk", "path")), before)
+
     def test_sibling_step_wider_than_one_segment_is_rejected(self):
         widest = self.mp.radix**self.mp.steplen - 1
         self.assertEqual(len(self.mp.segment(widest)), self.mp.steplen)
@@ -665,6 +863,23 @@ class MaterializedPathStaleInstanceTests(TestCase):
         sibling = Category.objects.get(name="s")
         self.assertEqual(sibling.parent_id, r2.pk)
 
+    def test_move_refreshes_cached_parent_and_preserves_unsaved_fields(self):
+        root = self.mp.add_root(name="root")
+        node = self.mp.add_child(root, name="node")
+        target = self.mp.add_child(root, name="target")
+        target = Category.objects.select_related("parent").get(pk=target.pk)
+        old_path = target.parent.path
+        self.mp.add_sibling(root, position="left", name="another")
+        node.name = "unsaved node"
+        target.name = "unsaved target"
+
+        self.mp.move(node, target, "last-child")
+
+        self.assertNotEqual(target.parent.path, old_path)
+        self.assertEqual(target.parent.path, root.path)
+        self.assertEqual(node.parent.pk, target.pk)
+        self.assertEqual((node.name, target.name), ("unsaved node", "unsaved target"))
+
     def test_refresh_keeps_unsaved_edits_to_other_fields(self):
         # Only the tree columns are re-read, so a caller that set a field and
         # then built structure does not silently lose the edit.
@@ -672,6 +887,107 @@ class MaterializedPathStaleInstanceTests(TestCase):
         root.name = "renamed-but-unsaved"
         self.mp.add_child(root, name="c")
         self.assertEqual(root.name, "renamed-but-unsaved")
+
+
+@mptree_only
+class MaterializedPathConcurrencyTests(TransactionTestCase):
+    @skipUnlessDBFeature("has_select_for_update_nowait")
+    def test_outer_transaction_locks_roots_before_local_then_forest_write(self):
+        mp = MaterializedPath(Category)
+        first = mp.add_root(name="first")
+        second = mp.add_root(name="second")
+
+        def lock_first():
+            try:
+                with transaction.atomic():
+                    Category.objects.select_for_update(nowait=True).get(pk=first.pk)
+            finally:
+                close_old_connections()
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            with transaction.atomic():
+                mp.add_child(second, name="child")
+                with self.assertRaises(DatabaseError):
+                    pool.submit(lock_first).result(timeout=5)
+                mp.add_sibling(second, position="left", name="middle")
+        self.assertEqual(list(mp.roots().values_list("name", flat=True)), ["first", "middle", "second"])
+
+    @skipUnlessDBFeature("has_select_for_update")
+    def test_concurrent_first_root_allocation(self):
+        barrier = Barrier(2, timeout=5)
+
+        def insert(name):
+            mp = MaterializedPath(Category)
+            save = mp._materialise
+
+            def simultaneous_save(*args, **kwargs):
+                if kwargs["path"] == mp.segment(1):
+                    barrier.wait()
+                return save(*args, **kwargs)
+
+            try:
+                with patch.object(mp, "_materialise", simultaneous_save):
+                    return mp.add_root(name=name)
+            finally:
+                close_old_connections()
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            roots = list(pool.map(insert, ["a", "b"]))
+        self.assertEqual(sorted(root.path for root in roots), ["0001", "0002"])
+
+    @skipUnlessDBFeature("has_select_for_update")
+    def test_standalone_child_inserts_in_different_roots_can_overlap(self):
+        mp = MaterializedPath(Category)
+        first = mp.add_root(name="first")
+        second = mp.add_root(name="second")
+
+        def insert():
+            try:
+                MaterializedPath(Category).add_child(second, name="b")
+            finally:
+                close_old_connections()
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            with mp.write_lock(first):
+                pool.submit(insert).result(timeout=5)
+        self.assertEqual(list(mp.children(second).values_list("name", flat=True)), ["b"])
+
+    @skipUnlessDBFeature("has_select_for_update")
+    def test_descendant_insert_waits_for_root_relayout(self):
+        mp = MaterializedPath(Category)
+        root = mp.add_root(name="root")
+        child = mp.add_child(root, name="child")
+        attempted = Event()
+        finished = Event()
+
+        def insert():
+            close_old_connections()
+            try:
+                def observe_lock(execute, sql, params, many, context):
+                    if "FOR UPDATE" in sql.upper():
+                        attempted.set()
+                    return execute(sql, params, many, context)
+
+                # Deliberately pass the instance loaded before the relayout.
+                with connection.execute_wrapper(observe_lock):
+                    MaterializedPath(Category).add_child(child, name="grandchild")
+                finished.set()
+            finally:
+                close_old_connections()
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            with transaction.atomic():
+                mp.add_sibling(root, position="left", name="new")
+                future = pool.submit(insert)
+                self.assertTrue(attempted.wait(5))
+                self.assertFalse(finished.wait(0.2))
+            future.result(timeout=10)
+        child.refresh_from_db()
+        grandchild = Category.objects.get(name="grandchild")
+        self.assertTrue(child.path.startswith(root.path))
+        self.assertEqual(grandchild.parent_id, child.pk)
+        self.assertTrue(grandchild.path.startswith(child.path))
+        self.assertEqual(child.numchild, 1)
 
 
 @mptree_only
@@ -954,65 +1270,78 @@ class MPTreeInvariantTests(TestCase):
         )
 
 
-@mptree_only
-@skipIf(
-    os.environ.get("GITHUB_ACTIONS") == "true",
-    "Benchmark is too slow for CI -- run locally instead.",
-)
+@skipIf(not issubclass(Category, MP_Node), "Run the comparison with CMS_TREE_BACKEND=treebeard")
+@skipIf(os.environ.get("GITHUB_ACTIONS") == "true", "Run benchmarks locally")
 class MPTreeBenchmark(TransactionTestCase):
-    """Timing only -- prints results, asserts correctness of the big move."""
+    """Time both orders on fresh fixtures and compare all stored tree fields."""
 
-    def test_benchmark_move_and_rebuild(self):
+    def _compare(self, label, setup, run):
+        timings = {"treebeard": [], "mptree": []}
+        expected = None
+        for _ in range(int(os.environ.get("MPTREE_BENCH_PAIRS", "1"))):
+            for order in (list(timings), list(reversed(timings))):
+                for backend in order:
+                    Category.objects.all().delete()
+                    fixture = setup()
+                    start = time.perf_counter()
+                    run(backend, *fixture)
+                    timings[backend].append((time.perf_counter() - start) * 1000)
+                    rows = list(Category.objects.order_by("pk").values_list(
+                        "pk", "parent_id", "path", "depth", "numchild"
+                    ))
+                    if expected is None:
+                        expected = rows
+                    else:
+                        self.assertEqual(rows, expected)
+        print(f"\n{label}")
+        for backend, samples in timings.items():
+            print(f"  {backend}: median {median(samples):.2f} ms, samples {[round(t, 2) for t in samples]}")
+
+    @staticmethod
+    def _move(backend, mp, node, target, position):
+        if backend == "treebeard":
+            # Treebeard maintains paths but does not know about the parent FK.
+            with transaction.atomic():
+                node.move(target, position)
+                Category.objects.filter(pk=node.pk).update(parent_id=target.pk)
+        else:
+            mp.move(node, target, position)
+
+    def test_benchmark_move(self):
         n = int(os.environ.get("MPTREE_BENCH_N", "10000"))
-        fanout = 5
 
-        # ----- subtree move on identical 10k trees -----------------------
-        mp = build_bulk(n, fanout)
-        node = Category.objects.get(pk=2)        # a root's first child
-        target = Category.objects.get(pk=6)      # a disjoint sibling branch
-        subtree_size = mp.descendants(node).count() + 1
+        def setup():
+            mp = build_bulk(n)
+            return mp, Category.objects.get(pk=2), Category.objects.get(pk=6), "last-child"
 
-        t0 = time.perf_counter()
-        node.move(target, "last-child")          # treebeard
-        tb_move = time.perf_counter() - t0
-
-        Category.objects.all().delete()
-        mp = build_bulk(n, fanout)
+        self._compare(f"Subtree move, n={n}", setup, self._move)
         node = Category.objects.get(pk=2)
-        target = Category.objects.get(pk=6)
-
-        t0 = time.perf_counter()
-        mp.move(node, target, "last-child")      # prototype (single UPDATE)
-        mp_move = time.perf_counter() - t0
-
-        # correctness of the prototype move at scale
-        node.refresh_from_db()
-        self.assertEqual(node.parent_id, target.pk)
+        self.assertEqual(node.parent_id, 6)
+        self.assertTrue(node.path.startswith(Category.objects.get(pk=6).path))
         self.assertEqual(Category.objects.count(), n)
 
-        # ----- full rebuild / fix_tree ----------------------------------
-        t0 = time.perf_counter()
-        Category.fix_tree()                      # treebeard
-        tb_fix = time.perf_counter() - t0
+    def test_benchmark_rebuild(self):
+        n = int(os.environ.get("MPTREE_BENCH_N", "10000"))
 
-        t0 = time.perf_counter()
-        mp.rebuild()                             # prototype
-        mp_rebuild = time.perf_counter() - t0
+        def setup():
+            mp = build_bulk(n)
+            # Leave a gap under the root on each fresh copy of the tree.
+            mp.move(Category.objects.get(pk=2), Category.objects.get(pk=6), "last-child")
+            return (mp,)
 
-        print(
-            f"\n[mptree benchmark] n={n}, moved subtree={subtree_size} nodes\n"
-            f"  move    treebeard={tb_move*1000:8.1f} ms   prototype={mp_move*1000:8.1f} ms\n"
-            f"  rebuild fix_tree ={tb_fix*1000:8.1f} ms   prototype={mp_rebuild*1000:8.1f} ms"
-        )
+        def rebuild(backend, mp):
+            if backend == "treebeard":
+                Category.fix_tree(fix_paths=True)
+            else:
+                mp.rebuild()
+
+        self._compare(f"Path repair, n={n}", setup, rebuild)
+        self.assertEqual(Category.objects.get(pk=3).path, "00010001")
 
     def test_benchmark_mid_insert(self):
-        # Worst case for _layout: a `first-child` move into a *wide* sibling
-        # group, which renumbers every existing sibling (unlike the last-child
-        # fast path, a single statement). Exercises the no-park shift.
         width = int(os.environ.get("MPTREE_BENCH_WIDTH", "2000"))
 
         def build():
-            Category.objects.all().delete()
             mp = MaterializedPath(Category)
             objs = [Category(pk=1, name="root", path=mp.segment(1), depth=1, numchild=width)]
             pk = 2
@@ -1029,27 +1358,9 @@ class MPTreeBenchmark(TransactionTestCase):
             x = pk
             objs.append(Category(pk=pk, name="X", path=mp.segment(2) + mp.segment(1), depth=2, parent_id=root2))
             Category.objects.bulk_create(objs, batch_size=1000)
-            return mp, x
+            return mp, Category.objects.get(pk=x), Category.objects.get(pk=1), "first-child"
 
-        _, x_pk = build()
-        root = Category.objects.get(pk=1)
-        x = Category.objects.get(pk=x_pk)
-        t0 = time.perf_counter()
-        x.move(root, "first-child")              # treebeard
-        tb = time.perf_counter() - t0
-
-        mp, x_pk = build()
-        root = Category.objects.get(pk=1)
-        x = Category.objects.get(pk=x_pk)
-        t0 = time.perf_counter()
-        mp.move(x, root, "first-child")          # prototype (_layout, no-park shift)
-        mp_t = time.perf_counter() - t0
-
-        x.refresh_from_db()
+        self._compare(f"First child, width={width}", build, self._move)
+        x = Category.objects.get(name="X")
         self.assertEqual(x.parent_id, 1)
-        self.assertEqual(mp.children(root).first().pk, x_pk)  # X is now first child
-
-        print(
-            f"\n[mptree mid-insert] first-child move into width={width} sibling group\n"
-            f"  move    treebeard={tb*1000:8.1f} ms   prototype={mp_t*1000:8.1f} ms"
-        )
+        self.assertEqual(x.path, "00010001")
