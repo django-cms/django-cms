@@ -120,6 +120,14 @@ class PostedValuesTest(SimpleTestCase):
         field = forms.MultipleChoiceField(choices=[("a", "A"), ("b", "B")])
         self.assertEqual(posted_values(field, ["a", "b"]), ["a", "b"])
 
+    def test_a_list_is_spread_for_a_multiple_hidden_input(self):
+        # It reads getlist() but does not set allow_multiple_selected.
+        field = forms.MultipleChoiceField(
+            choices=[("a", "A"), ("b", "B")], widget=forms.MultipleHiddenInput()
+        )
+        self.assertEqual(posted_values(field, ["a", "b"]), ["a", "b"])
+        self.assertEqual(posted_values(field, ""), [])
+
     def test_a_list_is_one_value_for_a_scalar_field(self):
         # A JSONField holding an array. Spreading it would hand the field the
         # array's last element instead of the array.
@@ -419,6 +427,51 @@ class CleanPluginDataTest(CMSTestCase):
             # Leaving it out is how a disabled field is left alone.
             form = self._clean({"external_link": "https://example.com/new"}, instance=self.link)
             self.assertEqual(form.cleaned_data["name"], "Original")
+
+    def test_a_disabled_field_its_widget_cannot_read_back_does_not_block_a_change(self):
+        """The form keeps a disabled field's initial value, so nothing is lost.
+
+        Refusing would leave no way to change the plugin at all, since a value
+        sent for a disabled field is refused as well.
+        """
+
+        class DisabledRowsForm(forms.ModelForm):
+            rows = forms.Field(disabled=True, required=False, widget=IndexedWidget())
+
+            class Meta:
+                model = Link
+                fields = ["name", "external_link"]
+
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                self.initial["rows"] = ["a"]
+
+        with patch.object(LinkPlugin, "form", DisabledRowsForm):
+            form = self._clean({"name": "Renamed"}, instance=self.link)
+
+        self.assertEqual(form.cleaned_data["name"], "Renamed")
+        self.assertEqual(form.cleaned_data["rows"], ["a"])
+
+    def test_a_multiple_hidden_input_takes_and_keeps_several_values(self):
+        class HiddenTagsForm(forms.ModelForm):
+            tags = forms.MultipleChoiceField(
+                choices=[("a", "A"), ("b", "B")], widget=forms.MultipleHiddenInput()
+            )
+
+            class Meta:
+                model = Link
+                fields = ["name", "external_link"]
+
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                self.initial["tags"] = ["a", "b"]
+
+        with patch.object(LinkPlugin, "form", HiddenTagsForm):
+            form = self._clean({"name": "Renamed"}, instance=self.link)
+            self.assertEqual(form.cleaned_data["tags"], ["a", "b"])
+
+            form = self._clean({"tags": ["b"]}, instance=self.link)
+            self.assertEqual(form.cleaned_data["tags"], ["b"])
 
     def test_a_nullable_boolean_takes_true_false_and_none(self):
         """``False`` is a value here, not an absence, and is read as one.

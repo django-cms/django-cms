@@ -35,7 +35,7 @@ import json
 from collections.abc import Mapping
 
 from django.forms.fields import FileField, JSONField
-from django.forms.widgets import MultiWidget
+from django.forms.widgets import MultipleHiddenInput, MultiWidget
 from django.utils.datastructures import MultiValueDict
 
 
@@ -100,7 +100,8 @@ def posted_values(field, value):
       ``JSONField`` holding an array.
 
     The signal is the widget's ``allow_multiple_selected``, because the widget
-    is what reads the data.
+    is what reads the data. ``MultipleHiddenInput`` takes several values without
+    setting it, and is recognised by its class.
 
     An empty list is nothing posted for a scalar field too:
     :meth:`MultiValueDict.get <django.utils.datastructures.MultiValueDict.get>`
@@ -120,7 +121,8 @@ def _posted(widget, value):
     """:func:`posted_values`, asked of the widget that reads the value."""
     if value is None:
         return []
-    several = bool(getattr(widget, "allow_multiple_selected", False))
+    several = isinstance(widget, MultipleHiddenInput) or bool(
+        getattr(widget, "allow_multiple_selected", False))
     if isinstance(value, (list, tuple)):
         if several:
             return list(value)
@@ -211,7 +213,8 @@ def refuse_unreadable(fields, supplied, stored, encoded):
     * a value **already stored** that cannot be re-encoded. The caller did not
       send this field, so a partial change would re-save the plugin with it
       emptied. A stored file is exempt: the form keeps it when none is
-      uploaded.
+      uploaded. So is a disabled field, which the form cleans from its initial
+      value.
     * a value supplied for a **disabled** field, which the form never reads.
 
     :raises ~django.core.exceptions.ValidationError: keyed by field name.
@@ -245,9 +248,11 @@ def refuse_unreadable(fields, supplied, stored, encoded):
 
     # A file widget reads uploads, never `data`, so a stored file cannot be
     # read back -- and FileField.clean() answers with the initial file anyway.
+    # A disabled field keeps its initial value too, whatever its widget reads.
     outstanding = {name: value for name, value in stored.items()
                    if name not in supplied
-                   and not isinstance(fields.get(name), FileField)}
+                   and not isinstance(fields.get(name), FileField)
+                   and not getattr(fields.get(name), "disabled", False)}
     for name, (widget, _reason) in unreadable(fields, outstanding, encoded).items():
         errors.setdefault(name, []).append(
             _("This field already holds a value that %(widget)s cannot read "
