@@ -194,12 +194,12 @@ class Page(MP_Node):
             kwargs["parent"] = self
         return super().add_child(**kwargs)
 
-    def add_sibling(self, pos=None, *args, **kwargs):
+    def add_sibling(self, pos="last-sibling", *args, **kwargs):
         if len(kwargs) == 1 and "instance" in kwargs:
             kwargs["instance"].parent_id = self.parent_id
         else:
             kwargs["parent_id"] = self.parent_id
-        return super().add_sibling(*args, **kwargs)
+        return super().add_sibling(pos, *args, **kwargs)
 
     def get_cached_ancestors(self):
         if self._has_cached_hierarchy():
@@ -706,12 +706,7 @@ class Page(MP_Node):
 
     def delete(self, *args, **kwargs):
         using = self._state.db or router.db_for_write(Page, instance=self)
-        Page.get_tree(self).using(using).delete_fast()
-
-        if self.parent_id:
-            Page.objects.using(using).filter(id=self.parent_id).update(
-                numchild=models.F("numchild") - 1
-            )
+        Page.objects.using(using).filter(pk=self.pk).delete()
         self.clear_cache(menu=True)
 
     def delete_translations(self, language=None):

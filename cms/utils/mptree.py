@@ -11,8 +11,8 @@ The module ships three things:
   algorithms against any model exposing the treebeard column layout
   (``path``/``depth``/``numchild``/``parent``). Operates set-based, never pulls
   a subtree into Python on the hot paths, uses only cross-database ORM
-  functions (``Concat``/``Substr``/``Length``/``F``), and locks at *parent-row*
-  granularity for concurrency.
+  functions (``Concat``/``Substr``/``Length``/``F``), and locks roots
+  before rewriting their subtrees.
 * :class:`MaterializedPathMixin` -- an abstract model exposing the subset of the
   treebeard ``MP_Node`` API that django-cms uses, delegating to the driver. Its
   fields are declared **identically to treebeard** so that swapping it in for
@@ -32,11 +32,12 @@ migration and ends treebeard byte-compatibility, so it is a deliberate later
 step, not part of this drop-in backend.
 """
 
-from collections import defaultdict
+from collections import Counter, defaultdict
+from contextlib import contextmanager
 from functools import wraps
 
-from django.db import models, router, transaction
-from django.db.models import F, Value
+from django.db import IntegrityError, models, router, transaction
+from django.db.models import Case, F, Value, When
 from django.db.models.functions import Concat, Length, Substr
 
 DEFAULT_ALPHABET = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"
@@ -62,7 +63,7 @@ def _atomic_on_alias(method):
 
     @wraps(method)
     def wrapped(self, *args, **kwargs):
-        with transaction.atomic(using=self.db_alias):
+        with self.write_lock():
             return method(self, *args, **kwargs)
 
     return wrapped
@@ -215,23 +216,58 @@ class MaterializedPath:
 
     # -- concurrency -----------------------------------------------------
 
-    def _lock_rows(self, *pks):
+    def _lock_roots(self):
+        # A concurrent root insertion may have committed while we waited.
+        # Repeat until the locked set includes the newly visible roots too.
+        roots = self.roots().order_by("pk").select_for_update().values_list("pk", flat=True)
+        locked = set(roots)
+        while locked:
+            current = set(roots.all())
+            if current <= locked:
+                break
+            locked.update(current)
+        return bool(locked)
+
+    @contextmanager
+    def write_lock(self, node=None, *, sibling=False, target=None):
+        """Use the same root lock order for the lifetime of a transaction.
+
+        A standalone operation can release a single root at commit. Inside
+        an outer transaction later operations may need other roots, so take
+        all roots in pk order from the first write. As with other tree reads,
+        planning after a lock wait assumes READ COMMITTED isolation.
         """
-        Take row-level write locks (in pk order, to avoid deadlocks) on the rows
-        whose sibling slot / numchild caches an operation will touch. Parent-row
-        granularity: writes under different parents do not serialise against each
-        other. No-op on backends without ``SELECT ... FOR UPDATE`` (SQLite).
-        """
-        if not self.lock:
-            return
-        pks = sorted({pk for pk in pks if pk is not None})
-        if pks:
-            list(
-                self.model._base_manager.using(self.db_alias)
-                .filter(pk__in=pks)
-                .order_by("pk")
-                .select_for_update()
+        standalone = transaction.get_autocommit(using=self.db_alias)
+        with transaction.atomic(using=self.db_alias):
+            # The single-root check already refreshed the caller's instances
+            # under the lock. Only re-read if we took the fallback path.
+            single_root = (
+                self.lock and standalone and node is not None and self._lock_single_root(node, sibling, target)
             )
+            if not single_root:
+                if self.lock:
+                    self._lock_roots()
+                self._refresh(node, target)
+            yield
+
+    def _lock_single_root(self, node, sibling, target):
+        # Recheck membership after waiting. Roll back the savepoint to release
+        # a speculative root lock before locking all roots in order.
+        with transaction.atomic(using=self.db_alias):
+            prefix = self._scoped().filter(pk=node.pk).order_by().values(
+                prefix=Substr("path", 1, self.steplen)
+            )[:1]
+            root = self.roots().filter(path=models.Subquery(prefix)).select_for_update().first()
+            self._refresh(node, target)
+            if (
+                root is not None
+                and node.path.startswith(root.path)
+                and (target is None or (node.parent_id is not None and target.path.startswith(root.path)))
+                and (not sibling or (target if target is not None else node).parent_id is not None)
+            ):
+                return True
+            transaction.set_rollback(True, using=self.db_alias)
+            return False
 
     def _refresh(self, *instances):
         """
@@ -242,9 +278,26 @@ class MaterializedPath:
         from those values rewrites the wrong rows. Only the tree columns are
         reloaded, so unsaved edits the caller made to other fields survive.
         """
-        for instance in instances:
-            if instance is not None and instance.pk is not None:
-                instance.refresh_from_db(using=self.db_alias, fields=TREE_FIELDS)
+        saved = [obj for obj in instances if obj is not None and obj.pk is not None]
+        if not saved:
+            return
+        if len(saved) == 1:
+            saved[0].refresh_from_db(using=self.db_alias, fields=TREE_FIELDS)
+            return
+
+        # Fetch both sides of a move together. Invalidate the cached parent
+        # even when its id is unchanged: its path may have been renumbered.
+        rows = self.model._base_manager.using(self.db_alias).filter(
+            pk__in=[obj.pk for obj in saved]
+        ).order_by().values_list("pk", *TREE_FIELDS)
+        by_pk = {pk: fields for pk, *fields in rows}
+        parent = self.model._meta.get_field("parent")
+        for obj in saved:
+            if obj.pk not in by_pk:
+                raise self.model.DoesNotExist(f"{self.model._meta.label} with pk={obj.pk} no longer exists.")
+            obj.path, obj.depth, obj.numchild, obj.parent_id = by_pk[obj.pk]
+            if parent.is_cached(obj):
+                parent.delete_cached_value(obj)
 
     # -- low-level subtree rewrite --------------------------------------
 
@@ -259,19 +312,15 @@ class MaterializedPath:
         qs = self._scoped().filter(path__startswith=old_prefix)
         self._ensure_path_fits(new_prefix)
         prefix_growth = len(new_prefix) - len(old_prefix)
-        if prefix_growth > 0:
-            # The subtree moves deeper (or is being parked under a longer
-            # placeholder prefix): every descendant path grows by the same
-            # amount, so the deepest one decides whether the whole rewrite
-            # fits. One aggregate query, only on the branch that can overflow.
-            longest = (
-                qs.annotate(_mptree_path_length=Length("path"))
-                .order_by("-_mptree_path_length")
-                .values_list("_mptree_path_length", flat=True)
-                .first()
-            )
-            if longest is not None:
-                self._ensure_path_length_fits(longest + prefix_growth)
+        if prefix_growth > 0 and self.path_max_length is not None:
+            # Every path grows by the same amount. Stop at the first path
+            # that would overflow instead of sorting the whole subtree.
+            limit = self.path_max_length - prefix_growth
+            if qs.alias(_mptree_length=Length("path")).filter(_mptree_length__gt=limit).exists():
+                raise TreePathOverflow(
+                    f"Subtree exceeds the {self.path_max_length}-character limit "
+                    f"for {self.model._meta.label}.path."
+                )
         update = {"path": Concat(Value(new_prefix), Substr("path", len(old_prefix) + 1))}
         if depth_delta:
             update["depth"] = F("depth") + depth_delta
@@ -381,18 +430,32 @@ class MaterializedPath:
 
     # -- build (append + positional insert) ------------------------------
 
-    @_atomic_on_alias
     def add_root(self, instance=None, **attrs):
-        self._lock_rows(*self.roots().values_list("pk", flat=True))
-        step = self._last_root_step() + 1
+        with transaction.atomic(using=self.db_alias):
+            if not self.lock or self._lock_roots():
+                return self._append_root(instance, attrs)
+            # There is no root to lock yet. Only retry if a competing
+            # first insert won the unique path while we were saving.
+            try:
+                with transaction.atomic(using=self.db_alias):
+                    return self._materialise(
+                        instance, attrs, path=self.segment(1), depth=1, parent=None
+                    )
+            except IntegrityError:
+                if not self._lock_roots():
+                    raise
+            return self._append_root(instance, attrs)
+
+    def _append_root(self, instance, attrs):
         return self._materialise(
-            instance, attrs, path=self.segment(step), depth=1, parent=None
+            instance, attrs, path=self.segment(self._last_root_step() + 1), depth=1, parent=None
         )
 
-    @_atomic_on_alias
     def add_child(self, parent, position="last-child", instance=None, **attrs):
-        self._lock_rows(parent.pk)
-        self._refresh(parent)
+        with self.write_lock(parent):
+            return self._add_child(parent, position, instance, attrs)
+
+    def _add_child(self, parent, position, instance, attrs):
         step = self._last_child_step(parent.path, parent.depth) + 1
         node = self._materialise(
             instance,
@@ -409,26 +472,51 @@ class MaterializedPath:
             self._refresh(node)
         return node
 
-    @_atomic_on_alias
     def add_sibling(self, node, position="last-sibling", instance=None, **attrs):
-        self._lock_rows(node.pk)
-        self._refresh(node)
+        if position is None:
+            position = "last-sibling"
+        with self.write_lock(node, sibling=True):
+            return self._add_sibling(node, position, instance, attrs)
+
+    def _add_sibling(self, node, position, instance, attrs):
         parent = node.parent
         if parent is None:
-            new = self.add_root(instance=instance, **attrs)
-            if position in ("first-sibling", "left"):
-                # rare: reorder roots is not exercised by django-cms; left to
-                # rebuild() which canonicalises root order.
-                pass
+            if position == "last-sibling":
+                step = self._last_root_step() + 1
+            else:
+                step = self.step_of(node.path)
+                if position == "first-sibling":
+                    step = 1
+                elif position == "right":
+                    step += 1
+                roots = self.roots().filter(path__gte=self.segment(step)).only("pk", "path")
+                # Stop at the first gap. Shift backwards so every destination
+                # is free, with one same-length rewrite per affected subtree.
+                shifted = []
+                free_step = step
+                for root in roots:
+                    if self.step_of(root.path) != free_step:
+                        break
+                    shifted.append(root)
+                    free_step += 1
+                self.segment(free_step)  # validate capacity before rewriting
+                for root in reversed(shifted):
+                    self._reprefix(
+                        old_prefix=root.path,
+                        new_prefix=self.segment(self.step_of(root.path) + 1),
+                        depth_delta=0,
+                    )
+            new = self._materialise(
+                instance, attrs, path=self.segment(step), depth=1, parent=None
+            )
+            self._refresh(node)
             return new
-        new = self.add_child(parent, instance=instance, **attrs)
-        if position in ("last-sibling", "right"):
-            # 'right' relative to an arbitrary sibling still lands at the end in
-            # this minimal implementation unless it must sit immediately after
-            # `node`; place precisely:
+        if position == "first-sibling":
+            return self._add_child(parent, "first-child", instance, attrs)
+        # Appending already yields "last-sibling"; "left"/"right" are relative to `node`.
+        new = self._add_child(parent, "last-child", instance, attrs)
+        if position in ("left", "right"):
             self._place_relative(new, node, after=(position == "right"))
-        elif position in ("first-sibling", "left"):
-            self._place_relative(new, node, after=False)
         return new
 
     def _place_relative(self, node, sibling, *, after):
@@ -443,40 +531,20 @@ class MaterializedPath:
 
     # -- move (single statement for append; layout for insert) -----------
 
-    @_atomic_on_alias
     def move(self, node, target, pos="last-child"):
         """
         Move ``node`` (and its whole subtree). Supported ``pos``:
         ``last-child``/``first-child`` (relative to ``target``) and
         ``left``/``right`` (relative to sibling ``target``).
         """
-        # Read the parent ids first so every row this move touches can be taken
-        # in one pk-ordered `_lock_rows` -- concurrent moves then queue behind
-        # each other instead of deadlocking on opposite acquisition orders. The
-        # values are unverified at this point; the lock below is what makes them
-        # true, and the re-read after it is what proves they still are.
-        parent_ids = dict(
-            self.model._base_manager.using(self.db_alias)
-            .filter(pk__in={pk for pk in (node.pk, target.pk) if pk is not None})
-            .values_list("pk", "parent_id")
-        )
-        self._lock_rows(
-            node.pk, target.pk, parent_ids.get(node.pk), parent_ids.get(target.pk)
-        )
-        # Everything below -- which parent to lock, which slot to target, the
-        # move-into-own-subtree check -- is planned from these tree columns, so
-        # they have to be the committed ones, not whatever the caller has been
-        # holding since an earlier request.
-        self._refresh(node, target)
+        with self.write_lock(node, sibling=pos in ("left", "right"), target=target):
+            return self._move(node, target, pos)
+
+    def _move(self, node, target, pos):
         old_parent_id = node.parent_id
 
         relative_to_sibling = pos in ("left", "right")
         new_parent_id = target.parent_id if relative_to_sibling else target.pk
-        # No-op when the pre-read was accurate (re-locking a row this
-        # transaction already holds is free); only a concurrent re-parent
-        # between the read and the lock makes this acquire anything new.
-        self._lock_rows(old_parent_id, new_parent_id)
-
         if not relative_to_sibling:
             new_parent = target
         elif new_parent_id is None:
@@ -709,7 +777,6 @@ class MaterializedPathMixin(models.Model):
         # parent's numchild cache correct (treebeard does this via its
         # queryset/model delete overrides). Descendants are removed by the
         # parent FK's on_delete cascade and do not affect surviving nodes.
-        parent_id = self.parent_id
         # Resolved before the delete: `Model.delete` accepts `using` positionally
         # as well as by keyword, and clears the instance's state afterwards.
         using = (
@@ -718,12 +785,15 @@ class MaterializedPathMixin(models.Model):
             or self._state.db
             or router.db_for_write(type(self), instance=self)
         )
-        result = super().delete(*args, **kwargs)
-        if parent_id is not None:
-            type(self)._base_manager.using(using).filter(pk=parent_id).update(
-                numchild=models.F("numchild") - 1
-            )
-        return result
+        with type(self)._tree(using=using).write_lock():
+            self.refresh_from_db(using=using, fields=TREE_FIELDS)
+            parent_id = self.parent_id
+            result = super().delete(*args, **kwargs)
+            if parent_id is not None:
+                type(self)._base_manager.using(using).filter(pk=parent_id).update(
+                    numchild=models.F("numchild") - 1
+                )
+            return result
 
 
 def get_tree_backend() -> str:
@@ -757,18 +827,72 @@ def get_tree_base() -> type:
     return MP_Node
 
 
+def _delete_by_parent(queryset):
+    """Cascade via the parent FK and decrement surviving parents on the same alias."""
+    # Joins can return a page more than once, but it is deleted only once.
+    rows = set(queryset.values_list("pk", "parent_id"))
+    deleted = {pk for pk, _ in rows}
+    lost = Counter(
+        parent_id for _, parent_id in rows
+        if parent_id is not None and parent_id not in deleted
+    )
+    using = queryset.db
+    result = models.QuerySet.delete(queryset)
+    for parent_id, num_lost in lost.items():
+        queryset.model._base_manager.using(using).filter(pk=parent_id).update(
+            # Floored at zero in case the cache was already stale. Not with
+            # Greatest(F("numchild") - n, 0): ``numchild`` is unsigned, so
+            # MySQL raises "value is out of range" on the subtraction before
+            # GREATEST ever sees it. CASE evaluates its branch lazily and so
+            # only subtracts where the result cannot underflow.
+            numchild=Case(
+                When(numchild__gte=num_lost, then=F("numchild") - num_lost),
+                default=0,
+                output_field=models.PositiveIntegerField(),
+            )
+        )
+    return result
+
+
+class MaterializedPathQuerySet(models.QuerySet):
+    def delete(self):
+        self._for_write = True
+        with self.model._tree(using=self.db).write_lock():
+            return _delete_by_parent(self)
+
+    delete.alters_data = True
+    delete.queryset_only = True
+
+    def delete_fast(self):
+        self._for_write = True
+        with self.model._tree(using=self.db).write_lock():
+            models.QuerySet.delete(self)
+
+
 def get_queryset_base() -> type:
-    """
-    Base class for ``PageQuerySet``. Treebeard mode keeps ``MP_NodeQuerySet``
-    (its only contribution is a tree-fixup ``delete``); mptree mode uses a plain
-    Django ``QuerySet`` so treebeard is not imported at all.
-    """
+    """Select the deletion implementation alongside the model base."""
     if get_tree_backend() == "mptree":
-        return models.QuerySet
+        return MaterializedPathQuerySet
 
     from treebeard.mp_tree import MP_NodeQuerySet
 
-    return MP_NodeQuerySet
+    class TreebeardQuerySet(MP_NodeQuerySet):
+        def delete(self):
+            # Treebeard starts fresh manager queries for its updates and
+            # deletes. Keep explicitly routed writes on the selected database.
+            self._for_write = True
+            if self._db and self._db != router.db_for_write(self.model):
+                with transaction.atomic(using=self.db):
+                    return _delete_by_parent(self)
+            return super().delete()
+
+        delete.alters_data = True
+        delete.queryset_only = True
+
+        def delete_fast(self):
+            models.QuerySet.delete(self)
+
+    return TreebeardQuerySet
 
 
 # ======================================================================
