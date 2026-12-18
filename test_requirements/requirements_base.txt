@@ -16,6 +16,8 @@ Pillow
 pyenchant
 pyflakes>=2.1
 python-coveralls>2.5.0
+pytest
+pytest-django
 unittest-xml-reporting
 ruff
 setuptools  # Since python 3.12
