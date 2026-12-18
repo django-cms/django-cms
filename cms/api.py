@@ -672,16 +672,21 @@ def copy_plugins_to_language(page, source_language, target_language, only_empty=
     :return int: number of copied plugins
     """
     source_placeholders = list(page.get_placeholders(source_language))
-    placeholder_ids = [placeholder.pk for placeholder in source_placeholders]
+    target_content = PageContent.admin_manager.current_content().get(page=page, language=target_language)
+    # Creates the placeholders a new translation does not have yet
+    target_content.rescan_placeholders()
+    target_placeholders = {
+        placeholder.slot: placeholder for placeholder in Placeholder.objects.get_for_obj(target_content)
+    }
     source_plugins = downcast_plugins(
         CMSPlugin.objects.filter(
-            placeholder_id__in=placeholder_ids,
+            placeholder_id__in=[placeholder.pk for placeholder in source_placeholders],
             language=source_language,
         ).order_by("position")
     )
     target_plugin_counts = dict(
         CMSPlugin.objects.filter(
-            placeholder_id__in=placeholder_ids,
+            placeholder_id__in=[placeholder.pk for placeholder in target_placeholders.values()],
             language=target_language,
         )
         .values("placeholder_id")
@@ -694,10 +699,13 @@ def copy_plugins_to_language(page, source_language, target_language, only_empty=
 
     copied = 0
     for placeholder in source_placeholders:
-        if not only_empty or not target_plugin_counts.get(placeholder.pk):
+        target = target_placeholders.get(placeholder.slot)
+        if target is None:
+            continue
+        if not only_empty or not target_plugin_counts.get(target.pk):
             copied_plugins = copy_plugins_to_placeholder(
                 plugins_by_placeholder[placeholder.pk],
-                placeholder,
+                target,
                 language=target_language,
                 plugins_are_downcast=True,
             )
