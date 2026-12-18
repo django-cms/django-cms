@@ -774,12 +774,7 @@ class Page(MP_Node):
 
     def delete(self, *args, **kwargs):
         using = self._state.db or router.db_for_write(Page, instance=self)
-        Page.get_tree(self).using(using).delete_fast()
-
-        if self.parent_id:
-            Page.objects.using(using).filter(id=self.parent_id).update(
-                numchild=models.F("numchild") - 1
-            )
+        Page.objects.using(using).filter(pk=self.pk).delete()
         self.clear_cache(menu=True)
 
     def delete_translations(self, language=None):
