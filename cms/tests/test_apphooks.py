@@ -232,7 +232,7 @@ class ApphooksTestCase(BaseApphooksTestCase):
         create_page("apphooked-page", "nav_playground.html", "en",
                     created_by=superuser, apphook="SampleApp")
         self.reload_urls()
-        checks.run_checks()
+        checks.run_checks(databases=["default"])
         self.apphook_clear()
 
     @override_settings(ROOT_URLCONF='cms.test_utils.project.urls_for_apphook_tests')
