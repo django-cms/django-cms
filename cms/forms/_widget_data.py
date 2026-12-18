@@ -142,7 +142,8 @@ def as_widget_data(fields, values):
     A key in *values* that is not a field's name is taken as a widget's own key
     and wins over what an encoder writes there, so a caller can still change
     one part of a composite value. A value whose encoder raises is left
-    unencoded for :func:`unreadable` to report.
+    unencoded for :func:`unreadable` to report: whatever keys the encoder had
+    written by then are discarded, so that half a value is never read as one.
     """
     out = MultiValueDict()
     for name, field in fields.items():
@@ -152,10 +153,15 @@ def as_widget_data(fields, values):
         encoder = encoder_for(widget)
         if encoder is None:
             continue
+        # Into a mapping of its own first: an encoder that raises part-way has
+        # already written some of its keys.
+        keys = MultiValueDict()
         try:
-            encoder(widget, name, values[name], out)
+            encoder(widget, name, values[name], keys)
         except Exception:
             continue
+        for key, posted in keys.lists():
+            out.setlist(key, posted)
 
     # The caller's own entries go in last: the plain value beside its encoding
     # for a field's name, and for any other key a widget's key addressed

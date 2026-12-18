@@ -210,6 +210,24 @@ class AsWidgetDataTest(SimpleTestCase):
 
         self.assertEqual(encoded.get("pair_0"), "declared")
 
+    def test_an_encoder_that_raises_part_way_leaves_none_of_its_keys(self):
+        # The first sub-widget's key is written before the second one's
+        # encoder raises. Left in place, the widget would read half the value
+        # and unreadable() would take that for the value having arrived.
+        class RaisingInput(forms.TextInput):
+            def value_to_datadict(self, name, value):
+                raise RuntimeError("this widget cannot encode anything")
+
+        fields = {"pair": PairField(widget=PairWidget(widgets=(forms.TextInput(), RaisingInput())))}
+        values = {"pair": {"left": "L", "right": "R"}}
+        encoded = as_widget_data(fields, values)
+
+        self.assertNotIn("pair_0", encoded)
+        self.assertNotIn("pair_1", encoded)
+        self.assertEqual(
+            unreadable(fields, values, encoded), {"pair": ("PairWidget", "ignored")}
+        )
+
     def test_a_field_absent_from_the_values_is_not_invented(self):
         encoded = as_widget_data({"pair": PairField()}, {})
         self.assertNotIn("pair_0", encoded)
