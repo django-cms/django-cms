@@ -200,6 +200,17 @@ jobs:
       env:
         DATABASE_URL: sqlite://localhost/testdb.sqlite
 
+    - name: Test page positioning and deletion with treebeard
+      if: matrix.python-version == '3.12' && matrix.requirements-file == 'django-5.2.txt'
+      env:
+        CMS_TREE_BACKEND: treebeard
+        DATABASE_URL: sqlite://localhost/testdb.sqlite
+      run: >-
+        coverage run manage.py test
+        cms.tests.test_mptree_backend.PagePositionTests
+        cms.tests.test_mptree_backend.PageQuerySetDeleteTests
+        cms.tests.test_page.PageDeletionAliasTests
+
     - name: Upload coverage data
       uses: actions/upload-artifact@v7
       with:
@@ -209,9 +220,6 @@ jobs:
 
   django-main-sqlite:
     runs-on: ${{ matrix.os }}
-    # The django-main jobs run the suite on the materialized-path tree backend
-    # (all databases). cms.tests.test_mptree_backend only runs under it; every
-    # other job stays on treebeard.
     env:
       CMS_TREE_BACKEND: mptree
     strategy:

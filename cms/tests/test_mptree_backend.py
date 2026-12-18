@@ -24,7 +24,7 @@ from threading import Barrier, Event
 from unittest import skipIf
 from unittest.mock import patch
 
-from django.db import DatabaseError, close_old_connections, connection, transaction
+from django.db import DatabaseError, IntegrityError, close_old_connections, connection, transaction
 from django.test import SimpleTestCase, TestCase, TransactionTestCase, skipUnlessDBFeature
 from treebeard.mp_tree import MP_Node
 
@@ -296,7 +296,6 @@ class PageTreeBackendTests(CMSTestCase):
         self.assertEqual(set(Page.get_root_nodes().values_list("pk", flat=True)), roots)
 
 
-@mptree_only
 class PageQuerySetDeleteTests(CMSTestCase):
     """``PageQuerySet.delete`` is the one queryset method with a backend-specific
     implementation: treebeard walks ``path`` prefixes to remove subtrees, while
@@ -448,6 +447,14 @@ class PageQuerySetDeleteTests(CMSTestCase):
 class MaterializedPathDriverTests(TestCase):
     def setUp(self):
         self.mp = MaterializedPath(Category)
+
+    def test_first_root_propagates_unrelated_integrity_errors(self):
+        # A missing name violates the NOT NULL constraint without a competing root.
+        with self.assertRaises(IntegrityError):
+            self.mp.add_root(name=None)
+
+        root = self.mp.add_root(name="valid")
+        self.assertEqual(root.path, self.mp.segment(1))
 
     def test_int2str(self):
         test_matrix = (
@@ -820,6 +827,20 @@ class MaterializedPathStaleInstanceTests(TestCase):
         self.assertEqual(child.parent_id, parent.pk)
         self.assertTrue(child.path.startswith(parent.path))
         self.assertEqual(child.depth, parent.depth + 1)
+
+    def test_move_rejects_deleted_target_even_if_its_path_is_reused(self):
+        node = self.mp.add_root(name="node")
+        target = self.mp.add_root(name="target")
+        Category.objects.filter(pk=target.pk).delete()
+        replacement = self.mp.add_root(name="replacement")
+        self.assertEqual(replacement.path, target.path)
+
+        with self.assertRaises(Category.DoesNotExist):
+            self.mp.move(node, target, "last-child")
+
+        self.assertEqual(list(self.mp.roots()), [node, replacement])
+        replacement.refresh_from_db()
+        self.assertEqual(replacement.numchild, 0)
 
     def test_move_plans_from_the_refreshed_target(self):
         r1 = self.mp.add_root(name="r1")
