@@ -372,6 +372,9 @@ class PageAdmin(PageDeleteMessageMixin, admin.ModelAdmin):
                 ),
                 permissions=AdminPagePermissions(self, request),
             )
+        except self.model.DoesNotExist:
+            # Deleted by a write that committed while we waited for the site lock.
+            raise self._get_404_exception(object_id)
         except ValidationError as error:
             return HttpResponseBadRequest(" ".join(error.messages))
         return HttpResponse("ok")

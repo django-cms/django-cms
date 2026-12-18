@@ -1,18 +1,24 @@
 """Separate-connection coverage for validation and writes under the site lock."""
 
+import re
 from concurrent.futures import ThreadPoolExecutor
+from io import StringIO
 from threading import Event
 
 from django.contrib.auth import get_user_model
 from django.contrib.sites.models import Site
+from django.core import management
 from django.core.exceptions import ValidationError
 from django.db import connection, connections, transaction
-from django.test import TransactionTestCase, skipUnlessDBFeature
+from django.test import TransactionTestCase, override_settings, skipUnlessDBFeature
 
 from cms.api import create_page, create_page_content
 from cms.models import Page, PageContent, PageUrl
 from cms.pages import services
+from cms.pages.transactions import lock_sites
 from cms.shared.operations import OperationContext
+
+SITE_LOCK = re.compile(r"django_site.* FOR (NO KEY )?UPDATE", re.DOTALL)
 
 
 @skipUnlessDBFeature("has_select_for_update")
@@ -43,7 +49,7 @@ class PageConcurrencyTests(TransactionTestCase):
                 connections.close_all()
 
         def observe_lock(execute, sql, params, many, context):
-            if "django_site" in sql and "FOR UPDATE" in sql:
+            if SITE_LOCK.search(sql):
                 locking.set()
             return execute(sql, params, many, context)
 
@@ -160,3 +166,87 @@ class PageConcurrencyTests(TransactionTestCase):
             )
         self.assertIn("language", caught.exception.message_dict)
         self.assertEqual(PageContent.admin_manager.filter(page=self.parent, language="de").count(), 1)
+
+    def test_homepage_selection_waits_for_current_selection_to_commit(self):
+        third = create_page("Third", "nav_playground.html", "en", site=self.site)
+
+        # The second selection must wait even though its page belongs to a
+        # different tree than the first one.
+        self.overlap(
+            lambda: Page.objects.get(pk=self.other.pk).set_as_homepage(),
+            lambda: Page.objects.get(pk=third.pk).set_as_homepage(),
+        )
+
+        self.assertEqual(list(Page.objects.filter(site=self.site, is_home=True)), [third])
+        self.assertEqual(PageUrl.objects.get(page=third, language="en").path, "")
+        self.assertEqual(PageUrl.objects.get(page=self.other, language="en").path, "other")
+        self.assertEqual(PageUrl.objects.get(page=self.parent, language="en").path, "parent")
+
+    @skipUnlessDBFeature("has_select_for_no_key_update")
+    def test_site_lock_allows_tree_insert_to_commit(self):
+        def create_child():
+            try:
+                with transaction.atomic():
+                    with connection.cursor() as cursor:
+                        cursor.execute("SET LOCAL lock_timeout = '2s'")
+                    # A direct tree insert, as third-party code may do it
+                    child = Page(site=self.site, parent=Page.objects.get(pk=self.parent.pk))
+                    child.add_to_tree(position="last-child")
+                    child.save()
+                return child.pk
+            finally:
+                connections.close_all()
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            with transaction.atomic():
+                lock_sites([self.site.pk])
+                # The insert must commit while a page write holds the site
+                # lock. Otherwise it keeps its tree root locked while waiting
+                # for the site's foreign-key check, causing a deadlock when
+                # the page write tries to lock that root.
+                child_pk = pool.submit(create_child).result(timeout=10)
+
+        self.assertEqual(Page.objects.get(pk=child_pk).parent_id, self.parent.pk)
+        self.parent.refresh_from_db()
+        self.assertEqual(self.parent.numchild, 1)
+
+    @skipUnlessDBFeature("has_select_for_update_nowait")
+    def test_site_copy_waits_for_site_lock_before_locking_roots(self):
+        destination = Site.objects.create(domain="copy.example", name="Copy destination")
+        self.parent.set_as_homepage()
+        languages = [{"code": "en", "name": "English"}]
+        site_lock_attempted = Event()
+
+        def observe_lock(execute, sql, params, many, context):
+            if SITE_LOCK.search(sql):
+                site_lock_attempted.set()
+            return execute(sql, params, many, context)
+
+        def copy_site():
+            try:
+                with connection.execute_wrapper(observe_lock):
+                    management.call_command(
+                        "cms", "copy", "site",
+                        from_site=str(self.site.pk),
+                        to_site=str(destination.pk),
+                        userid=self.context.user.pk,
+                        stdout=StringIO(),
+                    )
+            finally:
+                connections.close_all()
+
+        with override_settings(CMS_LANGUAGES={self.site.pk: languages, destination.pk: languages}):
+            destination_root = create_page("Existing", "nav_playground.html", "en", site=destination)
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                with transaction.atomic():
+                    lock_sites([destination.pk])
+                    result = pool.submit(copy_site)
+                    self.assertTrue(site_lock_attempted.wait(10), "Copy never tried to acquire the site lock")
+                    # A copy waiting for the site must not hold the root that
+                    # a concurrent homepage selection would need next.
+                    Page.objects.select_for_update(nowait=True).get(pk=destination_root.pk)
+                result.result(timeout=10)
+
+        self.assertEqual(Page.objects.on_site(destination).count(), 3)
+        home = Page.objects.on_site(destination).get(is_home=True)
+        self.assertEqual(home.get_title("en"), "Parent")

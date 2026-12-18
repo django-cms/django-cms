@@ -42,14 +42,31 @@ def page_url_errors(data):
         raise ValidationError({field: _("A page with this URL already exists.")}) from error
 
 
-def page_write(*targets, refresh=True, translate_errors=True):
-    """Lock the sites of named Site/Page/PageContent arguments until commit.
+def lock_sites(site_ids):
+    """Lock the rows of the given sites until the surrounding transaction ends.
 
     A site row exists even for the first page, unlike a page/tree lock. Locking
     all affected sites in primary-key order also covers cross-site copies.
     SQLite has no row locks: a no-op UPDATE obtains its database write lock
     before any page reads instead. Callers must acquire these locks before
     taking tree/page locks and use the default database, like page services.
+    """
+    assert connection.in_atomic_block, "lock_sites requires an active transaction"
+    sites = Site.objects.filter(pk__in=site_ids).order_by("pk")
+    if connection.vendor == "sqlite":
+        sites.update(domain=F("domain"))
+    else:
+        # Where available, only lock out other page writes, not the foreign-key
+        # checks of rows inserted for the site. A plain FOR UPDATE can deadlock
+        # with a writer that holds a tree root (e.g., a direct treebeard insert)
+        # while its new row waits for the site, and we wait for that root.
+        list(sites.select_for_update(no_key=connection.features.has_select_for_no_key_update))
+
+
+def page_write(*targets, refresh=True, translate_errors=True):
+    """Lock the sites of named Site/Page/PageContent arguments until commit.
+
+    See :func:`lock_sites` for the lock itself and its ordering requirements.
 
     Refresh inputs only after locking: their paths, related objects and custom
     caches may have been loaded before another operation committed. The legacy
@@ -69,11 +86,7 @@ def page_write(*targets, refresh=True, translate_errors=True):
             if not site_ids:
                 site_ids = {Site.objects.get_current().pk}
             with transaction.atomic():
-                sites = Site.objects.filter(pk__in=site_ids).order_by("pk")
-                if connection.vendor == "sqlite":
-                    sites.update(domain=F("domain"))
-                else:
-                    list(sites.select_for_update())
+                lock_sites(site_ids)
                 if refresh:
                     for obj in objects:
                         if obj is not None and obj.pk and not isinstance(obj, Site):
