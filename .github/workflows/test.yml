@@ -73,6 +73,7 @@ jobs:
 
     - name: Test with pytest (coverage enabled)
       run: |
+        python manage.py check
         coverage run -m pytest
       env:
         DATABASE_URL: postgres://postgres:postgres@127.0.0.1/postgres
@@ -140,6 +141,7 @@ jobs:
 
     - name: Test with pytest (coverage enabled)
       run: |
+        python manage.py check
         coverage run -m pytest
       env:
         DATABASE_URL: mysql://root@127.0.0.1/djangocms_test
@@ -193,7 +195,9 @@ jobs:
         uv pip install --system -e .
 
     - name: Test with pytest (coverage enabled)
-      run: coverage run -m pytest
+      run: |
+        python manage.py check
+        coverage run -m pytest
       env:
         DATABASE_URL: sqlite://localhost/testdb.sqlite
 
@@ -235,7 +239,9 @@ jobs:
         uv pip install --system -e .
 
     - name: Test with pytest (coverage enabled)
-      run: coverage run -m pytest
+      run: |
+        python manage.py check
+        coverage run -m pytest
       continue-on-error: true
       env:
         DATABASE_URL: sqlite://localhost/testdb.sqlite
@@ -293,6 +299,7 @@ jobs:
     - name: Test with pytest (coverage enabled)
       run: |
         python -c "from django import __version__ ; print(f'Django version {__version__}')"
+        python manage.py check
         coverage run -m pytest
       continue-on-error: true
       env:
@@ -349,6 +356,7 @@ jobs:
 
     - name: Test with pytest (coverage enabled)
       run: |
+        python manage.py check
         coverage run -m pytest
       continue-on-error: true
       env:
