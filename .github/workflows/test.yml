@@ -67,14 +67,14 @@ jobs:
       run: |
         sudo apt install gettext gcc -y
         python -m pip install --upgrade pip uv
-        uv pip install --system pytest
         uv pip install --system -r test_requirements/${{ matrix.requirements-file }}
         uv pip install --system -r test_requirements/databases.txt
         uv pip install --system -e .
 
-    - name: Test with django test runner (coverage enabled)
+    - name: Test with pytest (coverage enabled)
       run: |
-        coverage run manage.py test
+        python manage.py check
+        coverage run -m pytest
       env:
         DATABASE_URL: postgres://postgres:postgres@127.0.0.1/postgres
 
@@ -135,14 +135,14 @@ jobs:
       run: |
         sudo apt install gettext gcc -y
         python -m pip install --upgrade pip uv
-        uv pip install --system pytest
         uv pip install --system -r test_requirements/${{ matrix.requirements-file }}
         uv pip install --system -r test_requirements/databases.txt
         uv pip install --system -e .
 
-    - name: Test with django test runner (coverage enabled)
+    - name: Test with pytest (coverage enabled)
       run: |
-        coverage run manage.py test
+        python manage.py check
+        coverage run -m pytest
       env:
         DATABASE_URL: mysql://root@127.0.0.1/djangocms_test
 
@@ -190,13 +190,14 @@ jobs:
       run: |
         sudo apt install gettext gcc -y
         python -m pip install --upgrade pip uv
-        uv pip install --system pytest
         uv pip install --system -r test_requirements/${{ matrix.requirements-file }}
         uv pip install --system -r test_requirements/databases.txt
         uv pip install --system -e .
 
-    - name: Test with django test runner (coverage enabled)
-      run: coverage run manage.py test
+    - name: Test with pytest (coverage enabled)
+      run: |
+        python manage.py check
+        coverage run -m pytest
       env:
         DATABASE_URL: sqlite://localhost/testdb.sqlite
 
@@ -234,12 +235,13 @@ jobs:
       run: |
         sudo apt install gettext gcc -y
         python -m pip install --upgrade pip uv
-        uv pip install --system pytest
         uv pip install --system -r test_requirements/${{ matrix.requirements-file }}
         uv pip install --system -e .
 
-    - name: Test with django test runner (coverage enabled)
-      run: coverage run manage.py test
+    - name: Test with pytest (coverage enabled)
+      run: |
+        python manage.py check
+        coverage run -m pytest
       continue-on-error: true
       env:
         DATABASE_URL: sqlite://localhost/testdb.sqlite
@@ -290,15 +292,15 @@ jobs:
       run: |
         sudo apt install gettext gcc -y
         python -m pip install --upgrade pip uv
-        uv pip install --system pytest
         uv pip install --system -r test_requirements/${{ matrix.requirements-file }}
         uv pip install --system -r test_requirements/databases.txt
         uv pip install --system -e .
 
-    - name: Test with django test runner (coverage enabled)
+    - name: Test with pytest (coverage enabled)
       run: |
         python -c "from django import __version__ ; print(f'Django version {__version__}')"
-        coverage run manage.py test
+        python manage.py check
+        coverage run -m pytest
       continue-on-error: true
       env:
         DATABASE_URL: postgres://postgres:postgres@127.0.0.1/postgres
@@ -348,14 +350,14 @@ jobs:
       run: |
         sudo apt install gettext gcc -y
         python -m pip install --upgrade pip uv
-        uv pip install --system pytest
         uv pip install --system -r test_requirements/${{ matrix.requirements-file }}
         uv pip install --system -r test_requirements/databases.txt
         uv pip install --system -e .
 
-    - name: Test with django test runner (coverage enabled)
+    - name: Test with pytest (coverage enabled)
       run: |
-        coverage run manage.py test
+        python manage.py check
+        coverage run -m pytest
       continue-on-error: true
       env:
         DATABASE_URL: mysql://root@127.0.0.1/djangocms_test
