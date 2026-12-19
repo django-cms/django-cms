@@ -2276,6 +2276,30 @@ describe('CMS.Modal', function() {
             });
         });
 
+        it('does not take or remove a heading inside the edited content', function(done) {
+            modal._loadIframe({
+                url: '/cms/tests/frontend/unit/html/modal_iframe_content_heading.html',
+                title: 'Test title'
+            });
+            modal.ui.modal.find('iframe').on('load', function() {
+                expect(modal.ui.titlePrefix.text()).toEqual('Test title');
+                expect(modal.ui.titleSuffix.text()).toEqual('');
+                expect($(this).contents().find('h1').text()).toEqual('I am part of the plugin content');
+                done();
+            });
+        });
+
+        it('takes the title from the Django 6.1 title bar', function(done) {
+            modal._loadIframe({
+                url: '/cms/tests/frontend/unit/html/modal_iframe_title_bar.html'
+            });
+            modal.ui.modal.find('iframe').on('load', function() {
+                expect(modal.ui.titlePrefix.text()).toEqual('I am a title');
+                expect($(this).contents().find('h1').text()).toEqual('I am part of the plugin content');
+                done();
+            });
+        });
+
         it('sets iframe data ready', function(done) {
             modal._loadIframe({
                 url: '/cms/tests/frontend/unit/html/modal_iframe_title.html'
