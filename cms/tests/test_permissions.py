@@ -755,9 +755,91 @@ class GlobalPagePermissionEscalationTests(CMSTestCase):
         target = self._create_user('target', is_staff=True)
         existing = self._create_grant(target, sites=[other_site], can_publish=True)
 
+        request = self.get_request('/')
+        request.user = delegate
+        model_admin = admin.site._registry[GlobalPagePermission]
+        self.assertFalse(model_admin.has_change_permission(request, existing))
+        self.assertFalse(model_admin.has_delete_permission(request, existing))
+
+    def _changelist_grants(self, actor):
+        with self.login_user_context(actor):
+            response = self.client.get('/en/admin/cms/globalpagepermission/')
+        self.assertEqual(response.status_code, 200)
+        return set(response.context_data['cl'].result_list)
+
+    def test_grants_of_other_sites_are_not_listed(self):
+        """A manager of one site must not read the grants of another."""
+        other_site = Site.objects.create(domain='other.example.com', name='other')
+        delegate, own = self._create_delegate()
+        target = self._create_user('target', is_staff=True)
+        in_scope = self._create_grant(target, can_publish=True)
+        foreign = self._create_grant(target, sites=[other_site])
+        spanning = self._create_grant(target, sites=[Site.objects.get_current(), other_site])
+        everywhere = self._create_grant(target, sites=[])
+
+        grants = self._changelist_grants(delegate)
+
+        self.assertEqual(grants, {own, in_scope})
+        for hidden in (foreign, spanning, everywhere):
+            self.assertNotIn(hidden, grants)
+
+    def test_grant_on_other_site_cannot_be_viewed(self):
+        other_site = Site.objects.create(domain='other.example.com', name='other')
+        delegate, _grant = self._create_delegate()
+        target = self._create_user('target', is_staff=True)
+        foreign = self._create_grant(target, sites=[other_site], can_publish=True)
+
         with self.login_user_context(delegate):
-            response = self.client.get(self._change_url(existing))
-        self.assertFalse(response.context_data['has_change_permission'])
+            change = self.client.get(self._change_url(foreign))
+            history = self.client.get(
+                f'/en/admin/cms/globalpagepermission/{foreign.pk}/history/'
+            )
+        # Django answers an object outside the queryset like a missing one.
+        self.assertRedirects(change, '/en/admin/', fetch_redirect_response=False)
+        self.assertRedirects(history, '/en/admin/', fetch_redirect_response=False)
+
+    def test_own_grant_stays_visible_without_managing_permissions(self):
+        """Holding the model permission alone exposes nothing but one's own grants."""
+        viewer = self._create_user('viewer', is_staff=True)
+        viewer.user_permissions.add(Permission.objects.get(codename='view_globalpagepermission'))
+        own = self._create_grant(viewer)
+        self._create_grant(self._create_user('target', is_staff=True))
+
+        self.assertEqual(self._changelist_grants(self.reload(viewer)), {own})
+
+    def test_managing_flag_without_django_permission_does_not_widen_scope(self):
+        """The CMS flag alone is no authority to manage, hence none to read."""
+        viewer = self._create_user('viewer', is_staff=True)
+        viewer.user_permissions.add(Permission.objects.get(codename='view_globalpagepermission'))
+        own = self._create_grant(viewer, sites=[], can_change_permissions=True)
+        self._create_grant(self._create_user('target', is_staff=True))
+
+        self.assertEqual(self._changelist_grants(self.reload(viewer)), {own})
+
+    def test_unrestricted_manager_sees_every_grant(self):
+        other_site = Site.objects.create(domain='other.example.com', name='other')
+        delegate, own = self._create_delegate(sites=[])
+        target = self._create_user('target', is_staff=True)
+        foreign = self._create_grant(target, sites=[other_site])
+        everywhere = self._create_grant(target, sites=[])
+
+        self.assertEqual(self._changelist_grants(delegate), {own, foreign, everywhere})
+
+    def test_group_grant_defines_the_managed_sites(self):
+        other_site = Site.objects.create(domain='other.example.com', name='other')
+        manager = self._create_user('manager', is_staff=True)
+        manager.user_permissions.add(
+            *Permission.objects.filter(codename__in=['change_globalpagepermission', 'change_page'])
+        )
+        group = Group.objects.create(name='other site managers')
+        manager.groups.add(group)
+        group_grant = GlobalPagePermission.objects.create(group=group, can_change_permissions=True)
+        group_grant.sites.set([other_site])
+        target = self._create_user('target', is_staff=True)
+        on_other = self._create_grant(target, sites=[other_site])
+        self._create_grant(target)
+
+        self.assertEqual(self._changelist_grants(self.reload(manager)), {group_grant, on_other})
 
     def test_grant_with_untouchable_flags_cannot_be_deleted(self):
         delegate, _grant = self._create_delegate()
@@ -844,7 +926,8 @@ class GlobalPagePermissionEscalationTests(CMSTestCase):
                 'can_publish': 'on',
                 '_save': 'Save',
             })
-        self.assertEqual(response.status_code, 403)
+        # The grant is outside the manager's queryset, so Django treats it as missing.
+        self.assertRedirects(response, '/en/admin/', fetch_redirect_response=False)
         existing.refresh_from_db()
         self.assertEqual(existing.user, target)
 
