@@ -95,6 +95,18 @@ class Placeholder(models.Model):
         from cms.utils.permissions import get_model_permission_codename
 
         if not self.object_id:
+            # In 5.0 "Copy all" uses a PlaceholderField on the reference,
+            # leaving the inner placeholder without a generic source.
+            if self.pk and self.slot == "clipboard" and user.pk and not user.is_superuser:
+                from cms.models.placeholderpluginmodel import PlaceholderReference
+
+                try:
+                    owner_id = PlaceholderReference.objects.values_list(
+                        "placeholder__usersettings__user_id", flat=True
+                    ).get(placeholder_ref=self)
+                except (PlaceholderReference.DoesNotExist, PlaceholderReference.MultipleObjectsReturned):
+                    return False
+                return owner_id == user.pk
             # technically if placeholder is not attached to anything,
             # user should not be able to change it but if is superuser
             # then we "should" allow it.
@@ -198,7 +210,16 @@ class Placeholder(models.Model):
     def _get_source_remote_field(self):
         if self.object_id is None:
             return
-        return next(f for f in self.source._meta.get_fields() if f.related_model == Placeholder)
+        # Only fields that carry checks qualify: a source may have other
+        # relations to placeholders, such as a plugin's own ``placeholder``
+        # foreign key on a placeholder reference.
+        return next(
+            (
+                f for f in self.source._meta.get_fields()
+                if f.related_model == Placeholder and hasattr(f, "run_checks")
+            ),
+            None,
+        )
 
     def check_source(self, user):
         remote_field = self._get_source_remote_field()
