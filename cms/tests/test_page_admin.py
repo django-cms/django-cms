@@ -4516,6 +4516,35 @@ class PermissionsOnPageTest(PermissionsTestCase):
             self.assertRedirects(response, endpoint)
             self.assertTrue(self._page_permission_exists(user=staff_user_2, can_view=True))
 
+    @override_settings(
+        CMS_PAGE_CACHE=True,
+        # Leave the CMS page cache as the only cache in front of the page.
+        MIDDLEWARE=[m for m in settings.MIDDLEWARE if "django.middleware.cache" not in m],
+    )
+    def test_saving_view_restriction_invalidates_page_cache(self):
+        """Saving a restriction outside the advanced settings form must evict
+        cached anonymous responses for the page and its descendants.
+        """
+        from django.core.cache import cache
+
+        cache.clear()
+        self.addCleanup(cache.clear)
+
+        page = self._permissions_page
+        child = create_page("permissions-child", "nav_playground.html", "en", parent=page)
+        user = self.get_staff_user_with_no_permissions()
+        urls = [page.get_absolute_url("en"), child.get_absolute_url("en")]
+
+        for url in urls:
+            # The second request is answered by the page cache
+            self.assertEqual(self.client.get(url).status_code, 200)
+            self.assertEqual(self.client.get(url).status_code, 200)
+
+        self.add_page_permission(user, page, can_view=True)
+
+        for url in urls:
+            self.assertEqual(self.client.get(url).status_code, 404)
+
     def test_user_cant_add_page_view_restrictions(self):
         """
         User can't add page view restrictions if he
