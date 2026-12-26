@@ -793,6 +793,52 @@ class ViewRestrictionSubordinateTest(PermissionsOnTestCase):
 
         self.assertNotIn(self.outsider.pk, self._subordinate_users())
 
+    def _created_user(self, username):
+        parent_link_field = list(PageUser._meta.parents.values())[0]
+        user = self._create_user(username, is_staff=True)
+        data = model_to_dict(user, exclude=['groups', 'user_permissions'])
+        data[parent_link_field.name] = user
+        data['created_by'] = self.manager
+        return PageUser.objects.create(**data)
+
+    def test_view_restriction_keeps_created_user_subordinate(self):
+        # Naming an account the manager created in a view restriction must not
+        # take it out of the manager's hands.
+        created = self._created_user('created')
+        self.assertIn(created.pk, self._subordinate_users())
+
+        formset = self._view_restriction_formset(user=created)
+        self.assertTrue(formset.is_valid(), formset.errors)
+        formset.save()
+
+        self.assertIn(created.pk, self._subordinate_users())
+
+    def test_view_restriction_keeps_created_group_subordinate(self):
+        created = PageUserGroup.objects.create(name='created', created_by=self.manager)
+        self.assertIn(created.pk, self._subordinate_groups())
+
+        formset = self._view_restriction_formset(group=created)
+        self.assertTrue(formset.is_valid(), formset.errors)
+        formset.save()
+
+        self.assertIn(created.pk, self._subordinate_groups())
+
+    def test_view_restriction_beyond_managed_pages_ends_created_subordination(self):
+        # Read access to a page the manager does not manage is a right the
+        # manager must not gain by taking over the account.
+        created = self._created_user('created')
+        group = PageUserGroup.objects.create(name='created', created_by=self.manager)
+        root = self.page.get_parent_page()
+        for recipient in ({'user': created}, {'user': None, 'group': group}):
+            PagePermission.objects.create(
+                page=root, grant_on=ACCESS_PAGE, can_view=True,
+                **{flag: False for flag in PagePermission.get_all_permissions() if flag != 'can_view'},
+                **recipient,
+            )
+
+        self.assertNotIn(created.pk, self._subordinate_users())
+        self.assertNotIn(group.pk, self._subordinate_groups())
+
     def test_view_restriction_with_editing_rights_only_moves_to_subordinates(self):
         subordinate = self._create_user('subordinate', is_staff=True)
         row = self.add_page_permission(

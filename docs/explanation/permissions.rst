@@ -467,6 +467,11 @@ manager therefore cannot bring an account under their control by restricting
 a page to it. A view restriction that also stores editing rights can only be
 handed to a subordinate.
 
+Conversely, a view restriction on the pages a manager administers does not
+end an existing relationship: a user or group the manager created stays their
+subordinate when named in one. A view restriction on a page beyond those pages
+does end it, as taking over the account would give read access to that page.
+
 
 Delegating global page permissions
 ==================================
