@@ -301,7 +301,11 @@ superuser could do to those accounts:
 
 * create new staff users (new page-users are made staff automatically);
 * grant and revoke any permission or group the manager *themselves*
-  holds — they cannot hand out rights they do not have;
+  holds — they cannot hand out rights they do not have. A group holding
+  page or global permissions beyond the manager's reach (on another
+  site, or outside the pages the manager controls) cannot be assigned
+  either: being a member of it does not give the authority to pass its
+  rights on;
 * edit account status fields, including ``is_staff`` (admin-login
   capability) and ``is_active`` (whether the account may log in at
   all).
