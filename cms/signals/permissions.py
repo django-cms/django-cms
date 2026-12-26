@@ -101,7 +101,7 @@ def _clear_users_permissions(instance):
         menu_pool.clear(all=True)
 
 
-def _invalidate_page_cache_for_view_restriction(instance):
+def _invalidate_page_cache_for_view_restriction(instance, using=None):
     """A view restriction takes pages away from anonymous visitors, but the page
     cache is consulted before any permission check and still holds the responses
     rendered while those pages were public. Drop them -- the restriction may cover
@@ -110,17 +110,25 @@ def _invalidate_page_cache_for_view_restriction(instance):
     Rows without ``can_view`` do not affect what anonymous visitors may see, and
     lifting a restriction leaves nothing stale behind (restricted pages are never
     served from the page cache), so neither invalidates the cache.
+
+    Has to run once the row is written (``post_save``): an anonymous request
+    answered between an earlier invalidation and the write would put the public
+    response back into the cache.
     """
     if instance.can_view:
         invalidate_cms_page_cache()
         # The row is not visible to other connections before the transaction
         # commits: a concurrent anonymous request would cache the page again.
-        transaction.on_commit(invalidate_cms_page_cache)
+        # Without a transaction this runs right away.
+        transaction.on_commit(invalidate_cms_page_cache, using=using)
 
 
 def pre_save_pagepermission(instance, raw, **kwargs):
     _clear_users_permissions(instance)
-    _invalidate_page_cache_for_view_restriction(instance)
+
+
+def post_save_pagepermission(instance, raw, using=None, **kwargs):
+    _invalidate_page_cache_for_view_restriction(instance, using=using)
 
 
 def pre_delete_pagepermission(instance, **kwargs):
