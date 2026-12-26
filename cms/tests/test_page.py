@@ -205,6 +205,21 @@ def has_no_custom_user():
     return get_user_model().USERNAME_FIELD != "email"
 
 
+class PageDeletionAliasTests(TransactionTestCase):
+    databases = {"default", "other"}
+
+    def test_delete_subtree_on_explicit_alias(self):
+        root = create_page("root", "nav_playground.html", "en")
+        child = create_page("child", "nav_playground.html", "en", parent=root)
+        create_page("leaf", "nav_playground.html", "en", parent=child)
+        pages = Page.objects.using("other")
+        with self.assertNumQueries(0, using="default"):
+            count, deleted = pages.filter(pk=child.pk).delete()
+        self.assertGreaterEqual(count, 2)
+        self.assertEqual(deleted[Page._meta.label], 2)
+        self.assertEqual(list(pages.values_list("pk", "numchild")), [(root.pk, 0)])
+
+
 class PagesTestCase(TransactionCMSTestCase):
     def tearDown(self):
         cache.clear()
