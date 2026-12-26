@@ -478,7 +478,11 @@ def _beyond_managed_pages(user, site, model):
     anchored = Q()
     for _grant_on, path in managed:
         anchored |= Q(page__path__startswith=path)
-    candidates = PagePermission.objects.filter(anchored).select_related('page') if managed else ()
+    # The site is part of the scope: page permissions never reach across sites,
+    # so a page of another site is beyond it, wherever its path puts it.
+    candidates = (
+        PagePermission.objects.filter(anchored, page__site=site).select_related('page') if managed else ()
+    )
     covered = [
         permission.pk for permission in candidates
         if _permission_scope_is_covered(permission.page, permission.grant_on, managed)

@@ -968,6 +968,20 @@ class PageScopedSubordinatesTest(SubordinatesTestMixin, PermissionsOnTestCase):
                 self.add_page_permission(target, page, can_change=True)
                 self.assertNotIn(target.pk, self._subordinate_user_ids())
 
+    def test_permission_on_other_sites_page_below_managed_page_not_subordinate(self):
+        # The admin keeps a page on the site of its parent, the API does not
+        # enforce it. Page permissions do not reach across sites: a permission
+        # on such a page is not covered by the manager's, despite its path.
+        stray = create_page('stray', 'nav_playground.html', 'de', parent=self.branch, site=self.site2)
+        self.assertTrue(stray.path.startswith(self.branch.path))
+        target = self._get_page_user('stray-user')
+        self.add_page_permission(target, stray, can_change=True)
+        group = Group.objects.create(name='stray group')
+        self.add_page_permission(None, stray, group=group, can_change=True)
+
+        self.assertNotIn(target.pk, self._subordinate_user_ids())
+        self.assertNotIn(group.pk, self._subordinate_group_ids())
+
     def test_user_with_group_permission_beyond_managed_pages_not_subordinate(self):
         global_group = Group.objects.create(name='global group')
         self._global_grant([self.site1], group=global_group)
