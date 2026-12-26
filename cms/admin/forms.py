@@ -1353,6 +1353,39 @@ class ViewRestrictionInlineAdminForm(BasePagePermissionInlineAdminForm):
     def clean_can_view(self):
         return True
 
+    def clean(self):
+        cleaned_data = super().clean()
+        user = self._current_user
+        page = self._page
+        if user is None or page is None or user.is_superuser:
+            return cleaned_data
+        # Anyone may be named in a pure view restriction. A row that also
+        # stores editing rights is a grant: handing it to another recipient
+        # follows the rule of the permission inline, subordinates only.
+        carries_editing_rights = any(
+            getattr(self.instance, flag)
+            for flag in PagePermission.get_all_permissions()
+            if flag != "can_view"
+        )
+        if not carries_editing_rights:
+            return cleaned_data
+        site = Site.objects._get_site_by_id(page.site_id)
+        for field, subordinates in (
+            ("user", get_subordinate_users),
+            ("group", get_subordinate_groups),
+        ):
+            recipient = cleaned_data.get(field)
+            if (
+                field in self.changed_data
+                and recipient is not None
+                and not subordinates(user, site).filter(pk=recipient.pk).exists()
+            ):
+                self.add_error(field, forms.ValidationError(
+                    self.fields[field].error_messages["invalid_choice"],
+                    code="invalid_choice",
+                ))
+        return cleaned_data
+
 
 class GlobalPagePermissionAdminForm(BasePermissionAdminForm):
     """Admin form for site-wide page permissions.

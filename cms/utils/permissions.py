@@ -464,6 +464,23 @@ def has_global_permission(user, site, action, use_cache=True):
     return action in actions
 
 
+def _editing_grant_q(prefix="pagepermission__"):
+    """
+    Match page permission rows that grant at least one editing right.
+
+    A view restriction (``can_view`` only) names who may *read* a page. Its
+    recipients are not limited to the manager's subordinates, so such a row
+    must never make its user or group subordinate: otherwise a manager could
+    pick any account, restrict a page to it, and then manage - and take over -
+    that account.
+    """
+    q = Q()
+    for flag in PagePermission.get_all_permissions():
+        if flag != "can_view":
+            q |= Q(**{f"{prefix}{flag}": True})
+    return q
+
+
 def get_subordinate_users(user, site):
     """
     Returns users queryset, containing all subordinate users to given user
@@ -477,6 +494,9 @@ def get_subordinate_users(user, site):
 
     If user haves global permissions or is a superuser, then he can see all the
     users.
+
+    Only page permissions granting an editing right count. A view restriction
+    does not make its recipient subordinate.
 
     Superusers are never subordinate to a non-superuser, no matter how many
     permissions the latter holds. Otherwise a delegated administrator could
@@ -530,7 +550,7 @@ def get_subordinate_users(user, site):
     # normal query
     qs = get_user_model().objects.distinct().filter(
         Q(is_staff=True) & (
-            allow_list & Q(pagepermission__page__depth__gte=user_level)
+            allow_list & Q(pagepermission__page__depth__gte=user_level) & _editing_grant_q()
         ) | (
             Q(pageuser__created_by=user) & Q(pagepermission__page=None)
         )
@@ -574,7 +594,7 @@ def get_subordinate_groups(user, site):
 
     return Group.objects.distinct().filter(
         (
-            allow_list & Q(pagepermission__page__depth__gte=user_level)
+            allow_list & Q(pagepermission__page__depth__gte=user_level) & _editing_grant_q()
         ) | (
             Q(pageusergroup__created_by=user) & Q(pagepermission__page__isnull=True)
         )

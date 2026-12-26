@@ -2,15 +2,18 @@ from unittest.mock import patch
 
 from django.contrib import admin
 from django.contrib.auth import get_permission_codename, get_user_model
+from django.contrib.auth.models import Group
 from django.contrib.messages.storage.cookie import CookieStorage
 from django.contrib.sites.models import Site
 from django.core.exceptions import PermissionDenied
 from django.forms.models import model_to_dict
 from django.test.utils import override_settings
 
-from cms.models.permissionmodels import PageUser
+from cms.admin.permissionadmin import ViewRestrictionInlineAdmin
+from cms.models import Page
+from cms.models.permissionmodels import ACCESS_PAGE_AND_DESCENDANTS, PagePermission, PageUser
 from cms.test_utils.testcases import CMSTestCase
-from cms.utils.permissions import get_subordinate_users
+from cms.utils.permissions import get_subordinate_groups, get_subordinate_users
 from cms.utils.urlutils import admin_reverse
 
 
@@ -683,3 +686,126 @@ class SuperuserProtectionTest(PermissionsOnTestCase):
             self.assertEqual(response.status_code, 302)
 
         self.assertTrue(PageUser.objects.filter(pk=superuser.pk).exists())
+
+
+@override_settings(CMS_PERMISSION=True)
+class ViewRestrictionSubordinateTest(PermissionsOnTestCase):
+    """
+    A view restriction may name any user or group. It must therefore not make
+    its recipient subordinate: a manager could otherwise restrict a page to an
+    arbitrary account and then manage - and take over - that account.
+    """
+
+    def setUp(self):
+        from cms.api import create_page
+
+        self.site = Site.objects.get_current()
+        root = create_page('root', 'nav_playground.html', 'en')
+        self.page = create_page('child', 'nav_playground.html', 'en', parent=root)
+        self.manager = self.get_staff_user_with_no_permissions()
+        for codename in (
+            'change_page', 'change_pageuser', 'change_pageusergroup',
+            'add_pagepermission', 'change_pagepermission', 'delete_pagepermission',
+        ):
+            self.add_permission(self.manager, codename)
+        self.add_page_permission(
+            self.manager, self.page, can_change=True, can_change_permissions=True,
+        )
+        # A non-superuser administrator far above the manager.
+        self.outsider = self.get_staff_page_user()
+        self.outsider.set_password('original-password')
+        self.outsider.save()
+        self.add_global_permission(
+            self.outsider, can_change=True, can_publish=True, can_change_permissions=True,
+        )
+        self.group = Group.objects.create(name='outsiders')
+
+    def _subordinate_users(self):
+        return get_subordinate_users(self.manager, self.site).values_list('pk', flat=True)
+
+    def _subordinate_groups(self):
+        return get_subordinate_groups(self.manager, self.site).values_list('pk', flat=True)
+
+    def _view_restriction_formset(self, instance=None, **recipient):
+        inline = ViewRestrictionInlineAdmin(Page, admin.site)
+        request = self.get_request('/en/admin/')
+        request.user = self.manager
+        formset_class = inline.get_formset(request, self.page)
+        prefix = formset_class.get_default_prefix()
+        data = {
+            f'{prefix}-TOTAL_FORMS': 1,
+            f'{prefix}-INITIAL_FORMS': 1 if instance else 0,
+            f'{prefix}-MIN_NUM_FORMS': 0,
+            f'{prefix}-MAX_NUM_FORMS': 1000,
+            f'{prefix}-0-page': self.page.pk,
+            f'{prefix}-0-grant_on': ACCESS_PAGE_AND_DESCENDANTS,
+            f'{prefix}-0-can_view': 'on',
+        }
+        if instance:
+            data[f'{prefix}-0-id'] = instance.pk
+        data.update({f'{prefix}-0-{field}': value.pk for field, value in recipient.items()})
+        return formset_class(data, instance=self.page)
+
+    def test_view_restriction_does_not_make_user_subordinate(self):
+        formset = self._view_restriction_formset(user=self.outsider)
+        self.assertTrue(formset.is_valid(), formset.errors)
+        formset.save()
+
+        self.assertTrue(PagePermission.objects.filter(user=self.outsider.pk, can_view=True).exists())
+        self.assertNotIn(self.outsider.pk, self._subordinate_users())
+
+    def test_view_restriction_does_not_make_group_subordinate(self):
+        formset = self._view_restriction_formset(group=self.group)
+        self.assertTrue(formset.is_valid(), formset.errors)
+        formset.save()
+
+        self.assertTrue(PagePermission.objects.filter(group=self.group, can_view=True).exists())
+        self.assertNotIn(self.group.pk, self._subordinate_groups())
+
+    def test_editing_grant_still_makes_subordinate(self):
+        self.add_page_permission(self.outsider, self.page, can_change=True)
+        self.add_page_permission(None, self.page, group=self.group, can_change=True)
+
+        self.assertIn(self.outsider.pk, self._subordinate_users())
+        self.assertIn(self.group.pk, self._subordinate_groups())
+
+    def test_view_restriction_with_editing_rights_still_makes_subordinate(self):
+        self.add_page_permission(self.outsider, self.page, can_change=True, can_view=True)
+
+        self.assertIn(self.outsider.pk, self._subordinate_users())
+
+    def test_view_restriction_with_editing_rights_only_moves_to_subordinates(self):
+        subordinate = self._create_user('subordinate', is_staff=True)
+        row = self.add_page_permission(
+            subordinate, self.page, can_change=True, can_view=True,
+            grant_on=ACCESS_PAGE_AND_DESCENDANTS,
+        )
+
+        for recipient in ({'user': self.outsider}, {'group': self.group}):
+            with self.subTest(recipient=recipient):
+                formset = self._view_restriction_formset(row, **recipient)
+                self.assertFalse(formset.is_valid())
+                row.refresh_from_db()
+                self.assertEqual(row.user_id, subordinate.pk)
+                self.assertIsNone(row.group_id)
+        self.assertNotIn(self.outsider.pk, self._subordinate_users())
+
+    def test_manager_cant_take_over_user_named_in_view_restriction(self):
+        formset = self._view_restriction_formset(user=self.outsider)
+        self.assertTrue(formset.is_valid(), formset.errors)
+        formset.save()
+        endpoint = self.get_admin_url(PageUser, 'change', self.outsider.pk)
+        data = {
+            'password1': 'hijacked-password',
+            'password2': 'hijacked-password',
+            'usable_password': 'true',
+        }
+
+        with self.login_user_context(self.manager):
+            self.assertEqual(self.client.get(endpoint).status_code, 302)
+            endpoint = endpoint.replace('/change/', '/password/')
+            self.assertEqual(self.client.get(endpoint).status_code, 404)
+            self.assertEqual(self.client.post(endpoint, data).status_code, 404)
+
+        self.outsider.refresh_from_db()
+        self.assertTrue(self.outsider.check_password('original-password'))
