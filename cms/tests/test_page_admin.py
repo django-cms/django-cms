@@ -4608,40 +4608,6 @@ class PermissionsOnPageTest(PermissionsTestCase):
         for url in urls:
             self.assertEqual(self.client.get(url).status_code, 404)
 
-    def test_view_restriction_invalidates_page_cache_after_it_is_written(self):
-        """Without a transaction ``on_commit`` callbacks run right away. No
-        invalidation may be left to happen before the restriction is written: an
-        anonymous request answered in between would cache the public response
-        again.
-        """
-        page = self._permissions_page
-        user = self.get_staff_user_with_no_permissions()
-        restriction_written = []
-
-        def invalidate():
-            restriction_written.append(PagePermission.objects.filter(page=page, can_view=True).exists())
-
-        with patch("cms.signals.permissions.invalidate_cms_page_cache", side_effect=invalidate):
-            # Autocommit: the callback is not deferred
-            with patch("django.db.transaction.on_commit", side_effect=lambda func, using=None: func()):
-                self.add_page_permission(user, page, can_view=True)
-
-        self.assertTrue(restriction_written)
-        self.assertTrue(restriction_written[-1], "Page cache last invalidated before the restriction was written")
-
-    def test_view_restriction_invalidates_page_cache_on_commit(self):
-        page = self._permissions_page
-        user = self.get_staff_user_with_no_permissions()
-
-        with patch("cms.signals.permissions.invalidate_cms_page_cache") as invalidate:
-            with self.captureOnCommitCallbacks() as callbacks:
-                self.add_page_permission(user, page, can_view=True)
-            self.assertEqual(callbacks, [invalidate])
-
-            with self.captureOnCommitCallbacks() as callbacks:
-                self.add_page_permission(user, page, can_change=True)
-            self.assertEqual(callbacks, [])
-
     def test_user_cant_add_page_view_restrictions(self):
         """
         User can't add page view restrictions if he

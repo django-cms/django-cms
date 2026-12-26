@@ -110,16 +110,12 @@ def _invalidate_page_cache_for_view_restriction(instance, using=None):
     Rows without ``can_view`` do not affect what anonymous visitors may see, and
     lifting a restriction leaves nothing stale behind (restricted pages are never
     served from the page cache), so neither invalidates the cache.
-
-    Has to run once the row is written (``post_save``): an anonymous request
-    answered between an earlier invalidation and the write would put the public
-    response back into the cache.
     """
     if instance.can_view:
         invalidate_cms_page_cache()
         # The row is not visible to other connections before the transaction
         # commits: a concurrent anonymous request would cache the page again.
-        # Without a transaction this runs right away.
+        # The callback has to wait for the database the row is written to.
         transaction.on_commit(invalidate_cms_page_cache, using=using)
 
 
@@ -128,6 +124,9 @@ def pre_save_pagepermission(instance, raw, **kwargs):
 
 
 def post_save_pagepermission(instance, raw, using=None, **kwargs):
+    """Runs once the row is written: without a transaction ``on_commit`` calls
+    back at once, and before the save an anonymous request could still cache
+    the public page after the invalidation."""
     _invalidate_page_cache_for_view_restriction(instance, using=using)
 
 
