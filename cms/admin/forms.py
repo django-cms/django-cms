@@ -7,6 +7,7 @@ from django.contrib.auth.models import Permission
 from django.contrib.contenttypes.models import ContentType
 from django.contrib.sites.models import Site
 from django.core.exceptions import ObjectDoesNotExist, ValidationError
+from django.db.models import Q
 from django.forms.utils import ErrorList
 from django.forms.widgets import HiddenInput
 from django.utils import timezone
@@ -1641,12 +1642,46 @@ class PageUserChangeForm(UserChangeForm):
             self.fields["groups"].queryset = self.get_available_groups()
 
     def get_available_permissions(self):
-        permissions = self._current_user.get_all_permissions()
-        permission_codes = (perm.rpartition(".")[-1] for perm in permissions)
-        return Permission.objects.filter(codename__in=permission_codes)
+        """Permissions the current manager holds and may therefore hand out.
+
+        Codenames are only unique per content type: two apps with a model of
+        the same name both own e.g. ``change_report``. The app label has to be
+        part of the comparison, or holding one of them would let the manager
+        grant the other (CWE-269).
+        """
+        held = self._current_user.get_all_permissions()
+        codenames = {perm.partition(".")[2] for perm in held}
+        candidates = Permission.objects.filter(codename__in=codenames).values_list(
+            "pk", "content_type__app_label", "codename"
+        )
+        pks = [pk for pk, app_label, codename in candidates if f"{app_label}.{codename}" in held]
+        return Permission.objects.filter(pk__in=pks)
 
     def get_available_groups(self):
         return self._current_user.groups.all()
+
+    def _keep_unassignable(self, field_name):
+        """Add back what the user already has but the manager may not assign.
+
+        The choices of ``user_permissions`` and ``groups`` are limited to what
+        the manager holds. Anything else the edited user has cannot be
+        submitted, and would be removed on save without this. A manager can
+        neither grant nor revoke what they do not hold themselves.
+        """
+        selected = self.cleaned_data[field_name]
+        if self._current_user.is_superuser or not self.instance.pk:
+            return selected
+        field = self.fields[field_name]
+        unassignable = getattr(self.instance, field_name).exclude(pk__in=field.queryset.values("pk"))
+        return field.queryset.model._default_manager.filter(
+            Q(pk__in=[obj.pk for obj in selected]) | Q(pk__in=unassignable.values("pk"))
+        )
+
+    def clean_user_permissions(self):
+        return self._keep_unassignable("user_permissions")
+
+    def clean_groups(self):
+        return self._keep_unassignable("groups")
 
 
 class PageUserGroupForm(GenericCmsPermissionForm):
