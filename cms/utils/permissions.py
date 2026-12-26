@@ -465,6 +465,37 @@ def has_global_permission(user, site, action, use_cache=True):
     return action in actions
 
 
+def _editing_grant_q(prefix="pagepermission__"):
+    """
+    Match page permission rows that grant at least one editing right.
+
+    A view restriction (``can_view`` only) names who may *read* a page. Its
+    recipients are not limited to the manager's subordinates, so such a row
+    must never make its user or group subordinate: otherwise a manager could
+    pick any account, restrict a page to it, and then manage - and take over -
+    that account.
+    """
+    q = Q()
+    for flag in PagePermission.get_all_permissions():
+        if flag != "can_view":
+            q |= Q(**{f"{prefix}{flag}": True})
+    return q
+
+
+def _without_editing_grant_q(field):
+    """
+    Match the users or groups (``field``) holding no editing right on any page.
+
+    This is what "not assigned to any page" means for an account its manager
+    created: a view restriction grants no editing right, so naming the account
+    in one must not take it out of its creator's hands.
+    """
+    assigned = PagePermission.objects.filter(
+        _editing_grant_q(prefix=""), page__isnull=False, **{f"{field}__isnull": False}
+    )
+    return ~Q(pk__in=assigned.values(field))
+
+
 def _holders(model, page_permissions, global_permissions):
     """
     Returns the users or groups (``model``) holding any of the given page or
@@ -569,6 +600,10 @@ def get_subordinate_users(user, site):
     user does not manage. Users holding no permissions at all belong to no
     site and remain visible.
 
+    Only page permissions granting an editing right count. A view restriction
+    does not make its recipient subordinate, nor does one on the pages the
+    given user manages end the subordination of a user they created.
+
     Superusers are never subordinate to a non-superuser, no matter how many
     permissions the latter holds. Otherwise a delegated administrator could
     manage - and take over - a superuser account.
@@ -625,9 +660,9 @@ def get_subordinate_users(user, site):
     # normal query
     qs = get_user_model().objects.distinct().filter(
         Q(is_staff=True) & (
-            allow_list & Q(pagepermission__page__depth__gte=user_level)
+            allow_list & Q(pagepermission__page__depth__gte=user_level) & _editing_grant_q()
         ) | (
-            Q(pageuser__created_by=user) & Q(pagepermission__page=None)
+            Q(pageuser__created_by=user) & _without_editing_grant_q("user")
         )
     )
     qs = qs.exclude(pk=user.pk).exclude(groups__user__pk=user.pk)
@@ -675,9 +710,9 @@ def get_subordinate_groups(user, site):
 
     return Group.objects.distinct().filter(
         (
-            allow_list & Q(pagepermission__page__depth__gte=user_level)
+            allow_list & Q(pagepermission__page__depth__gte=user_level) & _editing_grant_q()
         ) | (
-            Q(pageusergroup__created_by=user) & Q(pagepermission__page__isnull=True)
+            Q(pageusergroup__created_by=user) & _without_editing_grant_q("group")
         )
     ).exclude(pk__in=_beyond_managed_pages(user, site, Group))
 

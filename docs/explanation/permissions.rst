@@ -459,6 +459,19 @@ any editing rights stored on the same grant are checked as well.
 Recipient user IDs are validated against the manager's subordinate users,
 including when the admin uses a raw-ID widget.
 
+View restrictions are the exception: they may name any user or group, since
+restricting who can read a page is not limited to the accounts a manager
+administers. For the same reason a view restriction never makes its recipient
+a subordinate. Only a grant carrying at least one editing right does. A
+manager therefore cannot bring an account under their control by restricting
+a page to it. A view restriction that also stores editing rights can only be
+handed to a subordinate.
+
+Conversely, a view restriction on the pages a manager administers does not
+end an existing relationship: a user or group the manager created stays their
+subordinate when named in one. A view restriction on a page beyond those pages
+does end it, as taking over the account would give read access to that page.
+
 
 Delegating global page permissions
 ==================================
