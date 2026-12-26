@@ -294,7 +294,13 @@ selected — is not subordinate, because managing it would hand the
 manager rights on a site they do not manage. Such an account has to be
 managed by someone whose authority covers all of its sites, or by a
 superuser. Accounts holding no page or global permissions belong to no
-site and are subordinate to every such manager.
+site and are subordinate to every such manager. A permission entry with
+every right switched off grants nothing and counts as none.
+
+The page permissions of a page list the grants to subordinate users and
+groups only, as only those can be chosen there. A grant to any other
+account stays in place, but is not shown to the manager and cannot be
+changed or removed by them.
 
 Within the subordinate set, the manager can do almost everything a
 superuser could do to those accounts:

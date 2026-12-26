@@ -28,7 +28,7 @@ from cms.cache.permissions import get_permission_cache, set_permission_cache
 from cms.middleware.user import CurrentUserMiddleware
 from cms.models import PageContent
 from cms.models.pagemodel import Page, PageUrl
-from cms.models.permissionmodels import PagePermission
+from cms.models.permissionmodels import GlobalPagePermission, PagePermission
 from cms.models.pluginmodel import CMSPlugin
 from cms.test_utils.project.sampleapp.models import SampleAppConfig
 from cms.test_utils.testcases import URL_CMS_PAGE_MOVE, CMSTestCase
@@ -2789,6 +2789,69 @@ class PermissionsOnGlobalTest(PermissionsTestCase):
                     can_change_permissions=False,
                 )
             )
+
+    def test_permission_rows_of_non_subordinates_do_not_block_saving(self):
+        """
+        The permission inline offers subordinate users and groups only. Rows
+        granting to other accounts - here holding rights on a site the manager
+        does not manage - are left out: they could not be submitted unchanged
+        and would block saving the page's permissions.
+        """
+        from django.contrib.auth.models import Group
+
+        admin = self.get_superuser()
+        page = self.get_permissions_test_page()
+        site2 = Site.objects.create(domain="site2.example.com", name="site2")
+        endpoint = self.get_admin_url(Page, "advanced", page.pk) + "?language=en"
+        staff_user = self.get_staff_user_with_no_permissions()
+        subordinate = self.get_staff_page_user(created_by=admin)
+        outsider = self._create_user("site2-user", is_staff=True)
+        outsider_group = Group.objects.create(name="site2 group")
+        for holder in ({"user": outsider}, {"group": outsider_group}):
+            GlobalPagePermission.objects.create(can_change=True, **holder).sites.set([site2])
+
+        kept = self.add_page_permission(user=subordinate, page=page, can_change=True)
+        hidden = [
+            self.add_page_permission(user=outsider, page=page, can_change=True),
+            self.add_page_permission(user=None, group=outsider_group, page=page, can_change=True),
+        ]
+
+        self.add_permission(staff_user, "change_page")
+        self.add_permission(staff_user, "change_pagepermission")
+        grant = self.add_global_permission(
+            staff_user,
+            can_change=True,
+            can_change_permissions=True,
+            can_change_advanced_settings=True,
+        )
+        grant.sites.set([page.site])
+
+        data = self._get_page_permissions_data(
+            page=page.pk,
+            user=subordinate.pk,
+            id=kept.pk,
+            can_change_permissions=False,
+        )
+        data["_continue"] = "1"
+
+        with self.login_user_context(staff_user):
+            response = self.client.get(endpoint)
+            self.assertContainsPermissions(response)
+            formset = next(
+                inline.formset for inline in response.context["inline_admin_formsets"]
+                if inline.formset.prefix == "pagepermission_set-2"
+            )
+            # Every rendered row can be submitted as it is
+            self.assertEqual([form.instance.pk for form in formset.initial_forms], [kept.pk])
+            for form in formset.initial_forms:
+                self.assertIn(form.instance.user, form.fields["user"].queryset)
+            response = self.client.post(endpoint, data)
+            self.assertEqual(response.status_code, 302)
+            self.assertRedirects(response, endpoint)
+
+        # The rows left out are neither changed nor deleted
+        for permission in hidden:
+            self.assertTrue(self._page_permission_exists(pk=permission.pk, can_change=True))
 
     def test_user_cant_edit_page_permissions(self):
         """
