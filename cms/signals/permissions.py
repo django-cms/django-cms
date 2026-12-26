@@ -119,7 +119,7 @@ def _clear_users_permissions(instance):
         menu_pool.clear(all=True)
 
 
-def _invalidate_page_cache_for_view_restriction(instance):
+def _invalidate_page_cache_for_view_restriction(instance, using=None):
     """A view restriction takes pages away from anonymous visitors, but the page
     cache is consulted before any permission check and still holds the responses
     rendered while those pages were public. Drop them -- the restriction may cover
@@ -133,14 +133,23 @@ def _invalidate_page_cache_for_view_restriction(instance):
         invalidate_cms_page_cache()
         # The row is not visible to other connections before the transaction
         # commits: a concurrent anonymous request would cache the page again.
-        transaction.on_commit(invalidate_cms_page_cache)
+        # The callback has to wait for the database the row is written to.
+        transaction.on_commit(invalidate_cms_page_cache, using=using)
 
 
 def pre_save_pagepermission(instance, raw, **kwargs):
     if raw:
         return
     _clear_users_permissions(instance)
-    _invalidate_page_cache_for_view_restriction(instance)
+
+
+def post_save_pagepermission(instance, raw, using=None, **kwargs):
+    """Runs once the row is written: without a transaction ``on_commit`` calls
+    back at once, and before the save an anonymous request could still cache
+    the public page after the invalidation."""
+    if raw:
+        return
+    _invalidate_page_cache_for_view_restriction(instance, using=using)
 
 
 def pre_delete_pagepermission(instance, **kwargs):
