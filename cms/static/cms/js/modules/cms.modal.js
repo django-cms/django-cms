@@ -1046,7 +1046,12 @@ class Modal {
                 }
                 iframe.show();
                 // set title of not provided
-                innerTitle = contents.find('#content h1:eq(0)');
+                // only take the admin page title, never a heading inside the edited
+                // content (#9036). Django < 6.1 renders it directly in #content,
+                // Django 6.1+ inside .titles-and-tools > .titles
+                innerTitle = contents
+                    .find('#content > h1, #content > .titles-and-tools > .titles > h1')
+                    .first();
 
                 // case when there is no prefix
                 // istanbul ignore next: never happens
