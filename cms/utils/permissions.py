@@ -429,16 +429,49 @@ def has_page_permission(user, page, action, use_cache=True):
     return has_generic_permission(page, user, action, site=page.site, check_global=False, use_cache=use_cache)
 
 
+def _granting_any_right(permissions):
+    """
+    Narrows page or global ``permissions`` to the rows with at least one
+    ``can_*`` flag set. A row with every flag disabled grants nothing.
+    """
+    granting = Q()
+    for field in permissions.model._meta.get_fields():
+        # Covers the flags outside ``get_all_permissions()``, too (``can_recover_page``).
+        if field.name.startswith("can_"):
+            granting |= Q(**{field.name: True})
+    return permissions.filter(granting)
+
+
 def _holders(model, page_permissions, global_permissions):
     """
     Returns the users or groups (``model``) holding any of the given page or
     global permissions. Users also hold the permissions of their groups.
+
+    Rows granting no right at all are ignored: there is nothing to take over
+    from their holder, so they must not put an account out of reach.
     """
-    held = Q(pagepermission__in=page_permissions) | Q(globalpagepermission__in=global_permissions)
+    held = (
+        Q(pagepermission__in=_granting_any_right(page_permissions))
+        | Q(globalpagepermission__in=_granting_any_right(global_permissions))
+    )
     groups = Group.objects.filter(held)
     if model is Group:
         return groups
     return model.objects.filter(held | Q(groups__in=groups))
+
+
+def _managed_page_scopes(user, site):
+    """
+    Returns the ``(grant_on, path)`` scopes of the page permissions which let
+    ``user`` change permissions on ``site``.
+
+    The permission cache is bypassed: its keys do not include the site, so it
+    may hold the scopes of another site, which must not decide who is
+    subordinate on this one.
+    """
+    from cms.utils.page_permissions import get_change_permissions_perm_tuples
+
+    return get_change_permissions_perm_tuples(user, site, check_global=False, use_cache=False)
 
 
 def _beyond_managed_sites(user, model):
@@ -470,9 +503,7 @@ def _beyond_managed_pages(user, site, model):
     attached to: one reaching to descendants the user does not manage lies
     beyond, as does one higher up, in another branch, or on another site.
     """
-    from cms.utils.page_permissions import get_change_permissions_perm_tuples
-
-    managed = get_change_permissions_perm_tuples(user, site, check_global=False)
+    managed = _managed_page_scopes(user, site)
     # Only permissions attached at or below a page the user manages can be
     # covered; their scope is compared to the user's combined scopes.
     anchored = Q()
@@ -557,8 +588,6 @@ def get_subordinate_users(user, site):
         Will return [user, C, X, D, Y, Z]. W was created by user, but is also
         assigned to higher level.
     """
-    from cms.utils.page_permissions import get_change_permissions_perm_tuples
-
     def without_superusers(qs):
         # A non-superuser must never be handed a superuser as a subordinate:
         # being able to manage the account means being able to take it over.
@@ -587,7 +616,7 @@ def get_subordinate_users(user, site):
 
     from cms.models import PermissionTuple
     allow_list = Q()
-    for perm_tuple in get_change_permissions_perm_tuples(user, site, check_global=False):
+    for perm_tuple in _managed_page_scopes(user, site):
         allow_list |= PermissionTuple(perm_tuple).allow_list("pagepermission__page")
 
     # normal query
@@ -613,8 +642,6 @@ def get_subordinate_groups(user, site):
     page permissions do not make the groups subordinate which hold permissions
     beyond the pages they cover.
     """
-    from cms.utils.page_permissions import get_change_permissions_perm_tuples
-
     try:
         user_level = get_user_permission_level(user, site)
     except NoPermissionsException:
@@ -638,7 +665,7 @@ def get_subordinate_groups(user, site):
 
     from cms.models import PermissionTuple
     allow_list = Q()
-    for perm_tuple in get_change_permissions_perm_tuples(user, site, check_global=False):
+    for perm_tuple in _managed_page_scopes(user, site):
         allow_list |= PermissionTuple(perm_tuple).allow_list("pagepermission__page")
 
     return Group.objects.distinct().filter(
