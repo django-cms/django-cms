@@ -803,6 +803,25 @@ class SiteScopedSubordinatesTest(SubordinatesTestMixin, PermissionsOnTestCase):
         self.assertIn(unassigned.pk, subordinates)
         self.assertIn(group.pk, self._subordinate_group_ids())
 
+    def test_permission_rows_granting_nothing_keep_holder_subordinate(self):
+        # A row with every flag disabled hands no right on the other site.
+        target = self._get_page_user('site2-empty-user')
+        group = Group.objects.create(name='site2 empty group')
+        page = create_page('site2 page', 'nav_playground.html', 'de', site=self.site2)
+        no_rights = dict.fromkeys(PagePermission.get_all_permissions(), False)
+        self.add_page_permission(target, page, **no_rights)
+        self.add_page_permission(None, page, group=group, **no_rights)
+        grant = GlobalPagePermission.objects.create(user=target, can_recover_page=False, **no_rights)
+        grant.sites.set([self.site2])
+
+        self.assertIn(target.pk, self._subordinate_user_ids())
+        self.assertIn(group.pk, self._subordinate_group_ids())
+
+        # Any single flag is a right the manager has no authority on.
+        grant.can_recover_page = True
+        grant.save()
+        self.assertNotIn(target.pk, self._subordinate_user_ids())
+
     def test_manager_of_all_sites_sees_users_of_every_site(self):
         target = self._get_page_user('site2-user')
         self._global_grant([self.site2], user=target)
@@ -932,6 +951,53 @@ class PageScopedSubordinatesTest(SubordinatesTestMixin, PermissionsOnTestCase):
                 target.groups.add(group)
                 self.assertNotIn(target.pk, self._subordinate_user_ids())
                 self.assertNotIn(group.pk, self._subordinate_group_ids())
+
+    def test_permission_row_granting_nothing_keeps_holder_subordinate(self):
+        target = self._get_leaf_user('leaf-user')
+        group = Group.objects.create(name='leaf group')
+        self.add_page_permission(None, self.leaf, group=group, can_change=True)
+        no_rights = dict.fromkeys(PagePermission.get_all_permissions(), False)
+
+        for page in (self.root, self.other_branch, self.site2_page):
+            self.add_page_permission(target, page, **no_rights)
+            self.add_page_permission(None, page, group=group, **no_rights)
+
+        self.assertIn(target.pk, self._subordinate_user_ids())
+        self.assertIn(group.pk, self._subordinate_group_ids())
+
+    def test_scopes_cached_for_other_site_do_not_make_subordinate(self):
+        """
+        The permission cache is not keyed by site. The scopes the manager holds
+        on another site must not leak into the subordinates of this one.
+        """
+        from django.core.cache import cache
+
+        from cms.utils.page_permissions import get_change_permissions_perm_tuples
+
+        self.addCleanup(cache.clear)
+        site2_child = create_page('site2 child', 'nav_playground.html', 'de', parent=self.site2_page)
+        site2_leaf = create_page('site2 leaf', 'nav_playground.html', 'de', parent=site2_child)
+        self.add_page_permission(
+            self.manager, self.site2_page, can_change=True, can_change_permissions=True,
+            grant_on=ACCESS_PAGE_AND_DESCENDANTS,
+        )
+        target = self._get_page_user('site2-leaf-user')
+        self.add_page_permission(target, site2_leaf, can_change=True)
+        group = Group.objects.create(name='site2 leaf group')
+        self.add_page_permission(None, site2_leaf, group=group, can_change=True)
+        self.manager = get_user_model().objects.get(pk=self.manager.pk)
+        self.assertNotIn(target.pk, self._subordinate_user_ids())
+        self.assertNotIn(group.pk, self._subordinate_group_ids())
+
+        # Warm the cache with the scopes of site 2 ...
+        cache.clear()
+        self.manager = get_user_model().objects.get(pk=self.manager.pk)
+        site2_scopes = get_change_permissions_perm_tuples(self.manager, self.site2, check_global=False)
+        self.assertEqual([path for _grant_on, path in site2_scopes], [self.site2_page.path])
+
+        # ... which the subordinates of site 1 must not be derived from.
+        self.assertNotIn(target.pk, self._subordinate_user_ids())
+        self.assertNotIn(group.pk, self._subordinate_group_ids())
 
     def _manage_branch_page_only(self):
         PagePermission.objects.filter(user=self.manager).update(grant_on=ACCESS_PAGE)
