@@ -682,6 +682,34 @@ def get_subordinate_groups(user, site):
     ).exclude(pk__in=_beyond_managed_pages(user, site, Group))
 
 
+def get_assignable_groups(user, site):
+    """
+    Returns the groups ``user`` may add to an account they manage: the groups
+    they are a member of themselves, without the ones holding permissions
+    beyond the reach of ``user`` on ``site`` - the same boundary which
+    :func:`get_subordinate_groups` draws.
+
+    Being a member of a group gives its rights, not the authority to hand
+    them on: adding a subordinate account to a group which holds permissions
+    on another site, or beyond the pages the user manages, would grant what
+    the user may not grant directly.
+    """
+    groups = user.groups.all()
+    if user.is_superuser or not get_cms_setting('PERMISSION'):
+        return groups
+
+    try:
+        user_level = get_user_permission_level(user, site)
+    except NoPermissionsException:
+        beyond = _beyond_unassigned(Group)
+    else:
+        if user_level == ROOT_USER_LEVEL:
+            beyond = _beyond_managed_sites(user, Group)
+        else:
+            beyond = _beyond_managed_pages(user, site, Group)
+    return groups.exclude(pk__in=beyond)
+
+
 def has_plugin_permission(user, plugin_type, permission_type):
     """
     Checks that a user has permissions for the plugin-type given to perform

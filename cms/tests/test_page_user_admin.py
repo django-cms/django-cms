@@ -714,6 +714,18 @@ class SubordinatesTestMixin:
         self.assertTrue(change_url.endswith('/change/'))
         return change_url[:-len('change/')] + 'password/'
 
+    def _assign_groups(self, target, *groups):
+        """Lets the manager submit the account's change form with the groups selected."""
+        data = model_to_dict(target, exclude=['date_joined', 'groups', 'user_permissions'])
+        data = {key: value for key, value in data.items() if value is not None}
+        data['_continue'] = '1'
+        data['date_joined_0'] = '2016-06-21'
+        data['date_joined_1'] = '15:00:00'
+        data['groups'] = [group.pk for group in groups]
+
+        with self.login_user_context(self.manager):
+            return self.client.post(self.get_admin_url(PageUser, 'change', target.pk), data)
+
     def _global_grant(self, sites, **kwargs):
         grant = GlobalPagePermission.objects.create(can_change=True, **kwargs)
         grant.sites.set(sites)
@@ -768,6 +780,43 @@ class SiteScopedSubordinatesTest(SubordinatesTestMixin, PermissionsOnTestCase):
         page = create_page('site2 page', 'nav_playground.html', 'de', site=self.site2)
         self.add_page_permission(target, page, can_change=True)
         self.assertNotIn(target.pk, self._subordinate_user_ids())
+
+    def test_cannot_assign_own_group_with_permission_on_other_site(self):
+        # Being a member of a group does not give the authority to hand its
+        # rights on a site the manager does not manage to another account.
+        global_group = Group.objects.create(name='site2 global')
+        self._global_grant([self.site2], group=global_group)
+        all_sites_group = Group.objects.create(name='all sites global')
+        self._global_grant([], group=all_sites_group)
+        page_group = Group.objects.create(name='site2 page')
+        page = create_page('site2 page', 'nav_playground.html', 'de', site=self.site2)
+        self.add_page_permission(None, page, group=page_group, can_change=True)
+
+        groups = (global_group, all_sites_group, page_group)
+        self.manager.groups.add(*groups)
+        targets = [self._get_page_user(f'target-{group.pk}') for group in groups]
+
+        for group, target in zip(groups, targets, strict=True):
+            with self.subTest(group=group.name):
+                response = self._assign_groups(target, group)
+
+                self.assertEqual(response.status_code, 200)
+                self.assertIn('groups', response.context['adminform'].form.errors)
+                self.assertFalse(target.groups.exists())
+                self.assertIn(target.pk, self._subordinate_user_ids())
+
+    def test_can_assign_own_group_within_managed_site(self):
+        plain_group = Group.objects.create(name='no cms permissions')
+        global_group = Group.objects.create(name='site1 global')
+        self._global_grant([self.site1], group=global_group)
+        self.manager.groups.add(plain_group, global_group)
+        target = self._get_page_user('target')
+
+        response = self._assign_groups(target, plain_group, global_group)
+
+        self.assertEqual(response.status_code, 302)
+        self.assertEqual(set(target.groups.all()), {plain_group, global_group})
+        self.assertIn(target.pk, self._subordinate_user_ids())
 
     def test_user_with_group_permission_on_other_site_not_subordinate(self):
         target = self._get_page_user('site2-group-user')
@@ -998,6 +1047,40 @@ class PageScopedSubordinatesTest(SubordinatesTestMixin, PermissionsOnTestCase):
         # ... which the subordinates of site 1 must not be derived from.
         self.assertNotIn(target.pk, self._subordinate_user_ids())
         self.assertNotIn(group.pk, self._subordinate_group_ids())
+
+    def test_cannot_assign_own_group_with_permission_beyond_managed_pages(self):
+        # Being a member of a group does not give the authority to hand its
+        # rights beyond the managed pages to another account.
+        global_group = Group.objects.create(name='global group')
+        self._global_grant([self.site1], group=global_group)
+        branch_group = Group.objects.create(name='other branch group')
+        self.add_page_permission(None, self.other_branch, group=branch_group, can_change=True)
+        site2_group = Group.objects.create(name='site2 group')
+        self.add_page_permission(None, self.site2_page, group=site2_group, can_change=True)
+
+        groups = (global_group, branch_group, site2_group)
+        self.manager.groups.add(*groups)
+        targets = [self._get_leaf_user(f'leaf-user-{group.pk}') for group in groups]
+
+        for group, target in zip(groups, targets, strict=True):
+            with self.subTest(group=group.name):
+                response = self._assign_groups(target, group)
+
+                self.assertEqual(response.status_code, 200)
+                self.assertIn('groups', response.context['adminform'].form.errors)
+                self.assertFalse(target.groups.exists())
+
+    def test_can_assign_own_group_within_managed_pages(self):
+        plain_group = Group.objects.create(name='no cms permissions')
+        leaf_group = Group.objects.create(name='leaf group')
+        self.add_page_permission(None, self.leaf, group=leaf_group, can_change=True)
+        self.manager.groups.add(plain_group, leaf_group)
+        target = self._get_leaf_user('leaf-user')
+
+        response = self._assign_groups(target, plain_group, leaf_group)
+
+        self.assertEqual(response.status_code, 302)
+        self.assertEqual(set(target.groups.all()), {plain_group, leaf_group})
 
     def _manage_branch_page_only(self):
         PagePermission.objects.filter(user=self.manager).update(grant_on=ACCESS_PAGE)
