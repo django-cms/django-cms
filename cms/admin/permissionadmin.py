@@ -132,6 +132,14 @@ class PagePermissionInlineAdmin(TabularInline):
                         if field not in grantable
                     })
             qs = qs.filter(allowed)
+            if not self.show_with_view_permissions and not request.user.is_superuser:
+                # The form offers subordinate users and groups only. The row of
+                # any other account could not be submitted unchanged: it would
+                # fail validation and block saving the page's permissions.
+                qs = qs.filter(
+                    Q(user__isnull=True) | Q(user__in=permissions.get_subordinate_users(request.user, obj.site)),
+                    Q(group__isnull=True) | Q(group__in=permissions.get_subordinate_groups(request.user, obj.site)),
+                )
         formset_cls._queryset = qs
         return formset_cls
 
