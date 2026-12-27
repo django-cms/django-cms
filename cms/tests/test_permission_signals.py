@@ -13,13 +13,17 @@ from io import StringIO
 from unittest.mock import patch
 
 import django
+from django.conf import settings
 from django.contrib.auth import get_user_model
 from django.contrib.auth.models import Group, update_last_login
+from django.core.cache import cache
 from django.core.management import call_command
 from django.db import DEFAULT_DB_ALIAS, connection
-from django.test.utils import CaptureQueriesContext
+from django.test.utils import CaptureQueriesContext, override_settings
 
 from cms.api import create_page
+from cms.cache import _get_cache_version
+from cms.cache.page import set_page_cache
 from cms.models import GlobalPagePermission, PagePermission, PageUser, PageUserGroup
 from cms.signals import permissions as permission_signals
 from cms.test_utils.testcases import CMSTestCase, TransactionCMSTestCase
@@ -200,6 +204,58 @@ class ViewRestrictionPageCacheTests(ViewRestrictionPageCacheMixin, CMSTestCase):
                 PagePermission.objects.create(page=self.page, user=self.user, can_change=True)
         self.assertEqual(callbacks, [])
         self.assertFalse(invalidate.called)
+
+
+@override_settings(
+    CMS_PAGE_CACHE=True,
+    # Leave the CMS page cache as the only cache in front of the page.
+    MIDDLEWARE=[m for m in settings.MIDDLEWARE if "django.middleware.cache" not in m],
+)
+class ViewRestrictionInFlightRequestTests(ViewRestrictionPageCacheMixin, CMSTestCase):
+    """A view restriction saved while an anonymous request is being answered."""
+
+    def setUp(self):
+        super().setUp()
+        cache.clear()
+        self.addCleanup(cache.clear)
+        self.url = self.page.get_absolute_url("en")
+
+    def _get_while_restricting(self):
+        """Requests the page; the restriction is saved after the request passed
+        the view permission check, just before its response is cached."""
+        def restrict_then_cache(response):
+            self._restrict()
+            return set_page_cache(response)
+
+        with patch("cms.page_rendering.set_page_cache", side_effect=restrict_then_cache) as callback:
+            response = self.client.get(self.url)
+        self.assertEqual(callback.call_count, 1)
+        return response
+
+    def test_in_flight_response_is_not_served_from_page_cache(self):
+        # The request was authorized while the page was public ...
+        self.assertEqual(self._get_while_restricting().status_code, 200)
+        self.assertTrue(self._restriction_exists())
+
+        # ... but its response must not be what the next visitors get.
+        self.assertNotEqual(self.client.get(self.url).status_code, 200)
+
+    def test_in_flight_response_keeps_page_cache_invalidated(self):
+        version = _get_cache_version()
+
+        self._get_while_restricting()
+
+        # Caching the response must not write back the version it started with
+        self.assertGreater(_get_cache_version(), version)
+
+    def test_response_is_cached_without_invalidation(self):
+        self.assertEqual(self.client.get(self.url).status_code, 200)
+        version = _get_cache_version()
+        with patch("cms.views.get_page_from_request") as get_page:
+            # Answered by the page cache: the page is not even looked up
+            self.assertEqual(self.client.get(self.url).status_code, 200)
+        self.assertFalse(get_page.called)
+        self.assertEqual(_get_cache_version(), version)
 
 
 class ViewRestrictionPageCacheAutocommitTests(ViewRestrictionPageCacheMixin, TransactionCMSTestCase):
