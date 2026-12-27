@@ -15,7 +15,7 @@ from django.utils.cache import (
 from django.utils.encoding import iri_to_uri
 from django.utils.timezone import now
 
-from cms.cache import _get_cache_key, _get_cache_version, _set_cache_version, _touch_cache_version
+from cms.cache import _get_cache_key, _get_cache_version, _touch_cache_version
 from cms.constants import EXPIRE_NOW, MAX_EXPIRATION_TTL
 from cms.toolbar.utils import get_toolbar_from_request
 from cms.utils import get_current_site
@@ -219,14 +219,15 @@ def get_xframe_cache(page: Page) -> int | None:
 def set_xframe_cache(page: Page, xframe_options: int) -> None:
     """Cache the resolved ``X-Frame-Options`` value for ``page``.
 
-    The cache version is re-written afterwards so the version key always
-    outlives the entries written against it (see
+    The lifespan of the cache version is extended afterwards, without writing
+    its value back, so the version key always outlives the entries written
+    against it and an invalidation in between is not undone (see
     :func:`cms.cache.invalidate_cms_page_cache`).
     """
     from django.core.cache import cache
 
     cache.set("cms:xframe_options:%s" % page.pk, xframe_options, version=_get_cache_version())
-    _set_cache_version(_get_cache_version())
+    _touch_cache_version()
 
 
 def _page_url_key(
@@ -258,8 +259,9 @@ def set_page_url_cache(
 ) -> None:
     """Cache the absolute ``url`` of a page for the ``content`` duration.
 
-    The cache version is re-written afterwards so the version key always
-    outlives the entries written against it (see
+    The lifespan of the cache version is extended afterwards, without writing
+    its value back, so the version key always outlives the entries written
+    against it and an invalidation in between is not undone (see
     :func:`cms.cache.invalidate_cms_page_cache`).
     """
     from django.core.cache import cache
@@ -270,7 +272,7 @@ def set_page_url_cache(
         get_cms_setting("CACHE_DURATIONS")["content"],
         version=_get_cache_version(),
     )
-    _set_cache_version(_get_cache_version())
+    _touch_cache_version()
 
 
 def get_page_url_cache(
