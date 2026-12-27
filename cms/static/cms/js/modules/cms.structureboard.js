@@ -761,6 +761,7 @@ class StructureBoard {
         const win = Helpers._getWindow();
 
         try {
+            // eslint-disable-next-line compat/compat
             return new URL(structure, win.location.href).pathname === win.location.pathname;
         } catch (e) {
             return false;
@@ -1766,6 +1767,7 @@ class StructureBoard {
                     let crossOrigin;
 
                     try {
+                        // eslint-disable-next-line compat/compat
                         crossOrigin = new URL(script.src).origin !== origin;
                     } catch (e) {
                         return;
