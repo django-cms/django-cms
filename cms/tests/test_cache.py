@@ -6,6 +6,7 @@ from sekizai.context import SekizaiContext
 
 from cms.api import add_plugin, create_page, create_page_content
 from cms.cache import invalidate_cms_page_cache
+from cms.cache.page import set_page_url_cache, set_xframe_cache
 from cms.cache.placeholder import (
     _get_placeholder_cache_key,
     _get_placeholder_cache_version,
@@ -870,3 +871,51 @@ class PlaceholderCacheTestCase(CMSTestCase):
                 self.placeholder_en, "en", 1, en_crazy_request
             )
             self.assertEqual(en_crazy_content, cached_en_crazy_content)
+
+
+class CacheVersionRaceTestCase(CMSTestCase):
+    """Writing cache entries must not undo a concurrent page cache invalidation."""
+
+    def setUp(self):
+        super().setUp()
+        from django.core.cache import cache
+
+        cache.clear()
+        self.addCleanup(cache.clear)
+
+    def _assert_keeps_invalidations(self, write):
+        from unittest.mock import patch
+
+        from django.core.cache import caches
+
+        from cms.cache import CMS_PAGE_CACHE_VERSION_KEY, _get_cache_version
+
+        initial = _get_cache_version()
+        backend = caches["default"]
+        cache_get = backend.get
+        invalidations = []
+        invalidating = []
+
+        def get_then_invalidate(key, *args, **kwargs):
+            value = cache_get(key, *args, **kwargs)
+            if key == CMS_PAGE_CACHE_VERSION_KEY and not invalidating:
+                # Another process invalidates the page cache right after this
+                # one read the version.
+                invalidating.append(True)
+                invalidate_cms_page_cache()
+                invalidating.clear()
+                invalidations.append(value)
+            return value
+
+        with patch.object(backend, "get", side_effect=get_then_invalidate):
+            write()
+
+        self.assertTrue(invalidations)
+        self.assertEqual(_get_cache_version(), initial + len(invalidations))
+
+    def test_set_xframe_cache_keeps_invalidation(self):
+        page = create_page("xframe", "nav_playground.html", "en")
+        self._assert_keeps_invalidations(lambda: set_xframe_cache(page, 1))
+
+    def test_set_page_url_cache_keeps_invalidation(self):
+        self._assert_keeps_invalidations(lambda: set_page_url_cache(1, "en", 1, "/en/page/"))

@@ -10,7 +10,7 @@ from django.utils.cache import (
 from django.utils.encoding import iri_to_uri
 from django.utils.timezone import now
 
-from cms.cache import _get_cache_key, _get_cache_version, _set_cache_version
+from cms.cache import _get_cache_key, _get_cache_version, _touch_cache_version
 from cms.constants import EXPIRE_NOW, MAX_EXPIRATION_TTL
 from cms.toolbar.utils import get_toolbar_from_request
 from cms.utils.compat.response import get_response_headers
@@ -111,7 +111,11 @@ def set_page_cache(response):
             patch_response_headers(response, cache_timeout=ttl)
             patch_vary_headers(response, vary_on)
 
-            version = _get_cache_version()
+            # The version the request started with, see get_page_cache(). If
+            # the page cache was invalidated since (say, by a view restriction
+            # saved while this response was being rendered), the entries land
+            # under the outdated version, where they are never read.
+            version = getattr(request, "_cms_page_cache_version", None) or _get_cache_version()
             # We also store the absolute expiration timestamp to avoid
             # recomputing it on cache-reads.
             expires_datetime = timestamp + timedelta(seconds=ttl)
@@ -134,8 +138,9 @@ def set_page_cache(response):
                 ttl,
                 version=version,
             )
-            # See note in invalidate_cms_page_cache()
-            _set_cache_version(version)
+            # See note in invalidate_cms_page_cache(). The version must not be
+            # written back: that would undo an invalidation since it was read.
+            _touch_cache_version()
     return response
 
 
@@ -143,6 +148,10 @@ def get_page_cache(request):
     from django.core.cache import cache
 
     version = _get_cache_version()
+    # Remembered for set_page_cache(): the response of this request is decided
+    # (page lookup, view permission check) and rendered after this point. It
+    # may only be stored under the version valid before all of that.
+    request._cms_page_cache_version = version
     # First resolve which headers (if any) the cached page varies on, then
     # build the content key from this request's values for those headers.
     vary_on = cache.get(_page_vary_headers_cache_key(request), version=version)
@@ -159,7 +168,7 @@ def set_xframe_cache(page, xframe_options):
     from django.core.cache import cache
 
     cache.set("cms:xframe_options:%s" % page.pk, xframe_options, version=_get_cache_version())
-    _set_cache_version(_get_cache_version())
+    _touch_cache_version()
 
 
 def _page_url_key(page_lookup, lang, site_id):
@@ -175,7 +184,7 @@ def set_page_url_cache(page_lookup, lang, site_id, url):
         get_cms_setting("CACHE_DURATIONS")["content"],
         version=_get_cache_version(),
     )
-    _set_cache_version(_get_cache_version())
+    _touch_cache_version()
 
 
 def get_page_url_cache(page_lookup, lang, site_id):

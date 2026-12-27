@@ -59,6 +59,7 @@ from cms.utils.page_permissions import (
     user_can_view_page,
 )
 from cms.utils.permissions import (
+    get_assignable_groups,
     get_current_user,
     get_grantable_global_permissions,
     get_grantable_page_permissions,
@@ -1659,6 +1660,7 @@ class PageUserAddForm(forms.ModelForm):
 
 class PageUserChangeForm(UserChangeForm):
     _current_user = None
+    _current_site = None
 
     class Meta:
         fields = "__all__"
@@ -1683,7 +1685,10 @@ class PageUserChangeForm(UserChangeForm):
         return Permission.objects.filter(codename__in=permission_codes)
 
     def get_available_groups(self):
-        return self._current_user.groups.all()
+        # Without the groups holding permissions beyond the manager's reach:
+        # being a member does not give the authority to hand those on.
+        site = self._current_site or Site.objects.get_current()
+        return get_assignable_groups(self._current_user, site)
 
 
 class PageUserGroupForm(GenericCmsPermissionForm):
