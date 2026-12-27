@@ -491,6 +491,8 @@ class StructureBoard {
                 const bodyAttributes = $('<div ' + bodyAttrs + '></div>')[0].attributes;
                 const htmlAttributes = $('<div ' + htmlAttrs + '></div>')[0].attributes;
                 const newToolbar = body.find('.cms-toolbar');
+                // Capture old scripts before detaching toolbar so CMS bundles are included
+                const oldScripts = document.body.querySelectorAll('script:not([type="application/json"])');
                 const toolbar = $('.cms').add('[data-cms]').detach();
                 const title = head.filter('title');
                 const bodyElement = $('body');
@@ -517,22 +519,43 @@ class StructureBoard {
                     $('html').attr(attr.name, attr.value);
                 });
 
+                // jQuery runs classic scripts itself when markup is inserted: inline and
+                // same-origin ones synchronously, cross-origin ones asynchronously and
+                // without telling anyone when they are done. Hold the latter back to
+                // load them ourselves below, where their completion can be awaited.
+                const heldBack = StructureBoard._holdBackCrossOriginScripts(body, head);
+
                 bodyElement.append(body);
                 $('head').append(head);
                 bodyElement.prepend(toolbar);
+                heldBack.forEach((type, script) => {
+                    if (type === null) {
+                        script.removeAttribute('type');
+                    } else {
+                        script.setAttribute('type', type);
+                    }
+                });
 
                 CMS.API.Toolbar._refreshMarkup(newToolbar);
                 $(window).trigger('resize');
 
                 Plugin._refreshPlugins();
 
-                const scripts = $('script');
+                // jQuery already ran the other classic scripts - in document order - when
+                // the markup was appended above. Running them again would initialize the
+                // site's javascript twice, so only take care of what jQuery skipped
+                // (e.g., module scripts) and of the scripts held back.
+                const newScripts = [
+                    ...document.body.querySelectorAll('script:not([type="application/json"])')
+                ].filter(script => !StructureBoard._isClassicScript(script) && !heldBack.has(script));
 
-                // istanbul ignore next
-                scripts.on('load', function() {
-                    window.document.dispatchEvent(new Event('DOMContentLoaded'));
-                    window.dispatchEvent(new Event('load'));
-                });
+                newScripts.push(...heldBack.keys());
+
+                that._processNewScripts(newScripts, oldScripts);
+
+                if (that.scriptReferenceCount === 0) {
+                    StructureBoard._triggerRefreshEvents();
+                }
 
                 const unhandledPlugins = bodyElement.find('template.cms-plugin');
 
@@ -702,6 +725,13 @@ class StructureBoard {
         this.ui.container.hide();
         this._preventScroll.stop();
 
+        // A full-width board switches the address bar to the structure endpoint
+        // (see _makeFullWidth). Closing the board has to undo that, or a reload
+        // would bring the full-width board back.
+        if (StructureBoard._isStructureUrl()) {
+            history.replaceState({}, '', CMS.config.settings.edit);
+        }
+
         // this is sometimes required for user-side scripts to
         // render dynamic elements on the page correctly.
         // e.g. you have a parallax script that calculates position
@@ -712,6 +742,30 @@ class StructureBoard {
         // to recalculate whatever is required there
         // istanbul ignore catch
         triggerWindowResize();
+    }
+
+    /**
+     * Checks if the address bar currently points to the structure endpoint.
+     *
+     * @method _isStructureUrl
+     * @private
+     * @static
+     * @returns {Boolean}
+     */
+    static _isStructureUrl() {
+        const { structure, edit } = CMS.config.settings;
+
+        if (!structure || !edit) {
+            return false;
+        }
+        const win = Helpers._getWindow();
+
+        try {
+            // eslint-disable-next-line compat/compat
+            return new URL(structure, win.location.href).pathname === win.location.pathname;
+        } catch (e) {
+            return false;
+        }
     }
 
     /**
@@ -1679,6 +1733,53 @@ class StructureBoard {
                 script.remove();
             }
         });
+    }
+
+    /**
+     * Checks if a script is a classic (non-module) javascript, i.e. one that jQuery
+     * executes itself when markup containing it is inserted into the document.
+     *
+     * @param {HTMLScriptElement} script
+     * @returns {boolean}
+     * @private
+     */
+    static _isClassicScript(script) {
+        return /^$|\/(?:java|ecma)script/i.test(script.type || '');
+    }
+
+    /**
+     * Keeps jQuery from executing the cross-origin classic scripts of not yet
+     * inserted markup by giving them a type jQuery (and the browser) ignores.
+     *
+     * @param {...jQuery} collections markup about to be inserted
+     * @returns {Map<HTMLScriptElement, string|null>} the scripts with their original type attribute
+     * @private
+     */
+    static _holdBackCrossOriginScripts(...collections) {
+        const heldBack = new Map();
+        const origin = Helpers._getWindow().location.origin;
+
+        collections.forEach(collection => {
+            collection
+                .find('script[src]')
+                .addBack('script[src]')
+                .each((index, script) => {
+                    let crossOrigin;
+
+                    try {
+                        // eslint-disable-next-line compat/compat
+                        crossOrigin = new URL(script.src).origin !== origin;
+                    } catch (e) {
+                        return;
+                    }
+                    if (crossOrigin && StructureBoard._isClassicScript(script)) {
+                        heldBack.set(script, script.getAttribute('type'));
+                        script.setAttribute('type', 'text/cms-held-back');
+                    }
+                });
+        });
+
+        return heldBack;
     }
 
     /**
