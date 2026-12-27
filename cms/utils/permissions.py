@@ -465,12 +465,31 @@ def has_global_permission(user, site, action, use_cache=True):
     return action in actions
 
 
+def _granting_any_right(permissions):
+    """
+    Narrows page or global ``permissions`` to the rows with at least one
+    ``can_*`` flag set. A row with every flag disabled grants nothing.
+    """
+    granting = Q()
+    for field in permissions.model._meta.get_fields():
+        # Covers the flags outside ``get_all_permissions()``, too (``can_recover_page``).
+        if field.name.startswith("can_"):
+            granting |= Q(**{field.name: True})
+    return permissions.filter(granting)
+
+
 def _holders(model, page_permissions, global_permissions):
     """
     Returns the users or groups (``model``) holding any of the given page or
     global permissions. Users also hold the permissions of their groups.
+
+    Rows granting no right at all are ignored: there is nothing to take over
+    from their holder, so they must not put an account out of reach.
     """
-    held = Q(pagepermission__in=page_permissions) | Q(globalpagepermission__in=global_permissions)
+    held = (
+        Q(pagepermission__in=_granting_any_right(page_permissions))
+        | Q(globalpagepermission__in=_granting_any_right(global_permissions))
+    )
     groups = Group.objects.filter(held)
     if model is Group:
         return groups
@@ -680,6 +699,34 @@ def get_subordinate_groups(user, site):
             Q(pageusergroup__created_by=user) & Q(pagepermission__page__isnull=True)
         )
     ).exclude(pk__in=_beyond_managed_pages(user, site, Group))
+
+
+def get_assignable_groups(user, site):
+    """
+    Returns the groups ``user`` may add to an account they manage: the groups
+    they are a member of themselves, without the ones holding permissions
+    beyond the reach of ``user`` on ``site`` - the same boundary which
+    :func:`get_subordinate_groups` draws.
+
+    Being a member of a group gives its rights, not the authority to hand
+    them on: adding a subordinate account to a group which holds permissions
+    on another site, or beyond the pages the user manages, would grant what
+    the user may not grant directly.
+    """
+    groups = user.groups.all()
+    if user.is_superuser or not get_cms_setting('PERMISSION'):
+        return groups
+
+    try:
+        user_level = get_user_permission_level(user, site)
+    except NoPermissionsException:
+        beyond = _beyond_unassigned(Group)
+    else:
+        if user_level == ROOT_USER_LEVEL:
+            beyond = _beyond_managed_sites(user, Group)
+        else:
+            beyond = _beyond_managed_pages(user, site, Group)
+    return groups.exclude(pk__in=beyond)
 
 
 def has_plugin_permission(user, plugin_type, permission_type):

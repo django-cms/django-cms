@@ -356,7 +356,9 @@ const webpackBundle = function(opts) {
             }
             log.plain('[webpack] ' + stats.toString({ maxModules: Infinity, colors: true, optimizationBailout: true }));
             if (typeof done !== 'undefined' && (!opts || !opts.watch)) {
-                done();
+                // A failed build leaves the previous bundles in place: tasks
+                // running after this one must not go on to use them.
+                done(stats.hasErrors() ? new Error('webpack: the bundles failed to build') : undefined);
             }
         });
     };
@@ -501,5 +503,10 @@ exports['bundle:stats'] = webpackBundleStats();
 exports['bundle:analyze'] = gulp.series(webpackBundleStats(), analyzeWebpackStatsServer);
 exports['bundle:analyze:static'] = gulp.series(webpackBundleStats(), analyzeWebpackStatsStatic);
 exports.unitTest = unitTest;
-exports.testsIntegration = testsIntegration;
-exports.tests = gulp.series(unitTest, testsIntegration);
+// The integration tests drive the bundles in js/dist, not the modules: build
+// them first, so the tests run against the current sources.
+const bundleForTests = webpackBundle();
+
+bundleForTests.displayName = 'bundle';
+exports.testsIntegration = gulp.series(bundleForTests, testsIntegration);
+exports.tests = gulp.series(unitTest, bundleForTests, testsIntegration);
