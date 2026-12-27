@@ -1112,3 +1112,51 @@ class PageURLCacheTestCase(CMSTestCase):
         self.assertEqual(get_page_url_cache("my-page", "en", 1), "/en/my-page/")
         invalidate_cms_page_cache()
         self.assertIsNone(get_page_url_cache("my-page", "en", 1))
+
+
+class CacheVersionRaceTestCase(CMSTestCase):
+    """Writing cache entries must not undo a concurrent page cache invalidation."""
+
+    def setUp(self):
+        super().setUp()
+        from django.core.cache import cache
+
+        cache.clear()
+        self.addCleanup(cache.clear)
+
+    def _assert_keeps_invalidations(self, write):
+        from unittest.mock import patch
+
+        from django.core.cache import caches
+
+        from cms.cache import CMS_PAGE_CACHE_VERSION_KEY, _get_cache_version
+
+        initial = _get_cache_version()
+        backend = caches["default"]
+        cache_get = backend.get
+        invalidations = []
+        invalidating = []
+
+        def get_then_invalidate(key, *args, **kwargs):
+            value = cache_get(key, *args, **kwargs)
+            if key == CMS_PAGE_CACHE_VERSION_KEY and not invalidating:
+                # Another process invalidates the page cache right after this
+                # one read the version.
+                invalidating.append(True)
+                invalidate_cms_page_cache()
+                invalidating.clear()
+                invalidations.append(value)
+            return value
+
+        with patch.object(backend, "get", side_effect=get_then_invalidate):
+            write()
+
+        self.assertTrue(invalidations)
+        self.assertEqual(_get_cache_version(), initial + len(invalidations))
+
+    def test_set_xframe_cache_keeps_invalidation(self):
+        page = create_page("xframe", "nav_playground.html", "en")
+        self._assert_keeps_invalidations(lambda: set_xframe_cache(page, 1))
+
+    def test_set_page_url_cache_keeps_invalidation(self):
+        self._assert_keeps_invalidations(lambda: set_page_url_cache(1, "en", 1, "/en/page/"))
