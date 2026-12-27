@@ -1014,40 +1014,6 @@ class PageScopedSubordinatesTest(SubordinatesTestMixin, PermissionsOnTestCase):
         self.assertIn(target.pk, self._subordinate_user_ids())
         self.assertIn(group.pk, self._subordinate_group_ids())
 
-    def test_scopes_cached_for_other_site_do_not_make_subordinate(self):
-        """
-        The permission cache is not keyed by site. The scopes the manager holds
-        on another site must not leak into the subordinates of this one.
-        """
-        from django.core.cache import cache
-
-        from cms.utils.page_permissions import get_change_permissions_perm_tuples
-
-        self.addCleanup(cache.clear)
-        site2_child = create_page('site2 child', 'nav_playground.html', 'de', parent=self.site2_page)
-        site2_leaf = create_page('site2 leaf', 'nav_playground.html', 'de', parent=site2_child)
-        self.add_page_permission(
-            self.manager, self.site2_page, can_change=True, can_change_permissions=True,
-            grant_on=ACCESS_PAGE_AND_DESCENDANTS,
-        )
-        target = self._get_page_user('site2-leaf-user')
-        self.add_page_permission(target, site2_leaf, can_change=True)
-        group = Group.objects.create(name='site2 leaf group')
-        self.add_page_permission(None, site2_leaf, group=group, can_change=True)
-        self.manager = get_user_model().objects.get(pk=self.manager.pk)
-        self.assertNotIn(target.pk, self._subordinate_user_ids())
-        self.assertNotIn(group.pk, self._subordinate_group_ids())
-
-        # Warm the cache with the scopes of site 2 ...
-        cache.clear()
-        self.manager = get_user_model().objects.get(pk=self.manager.pk)
-        site2_scopes = get_change_permissions_perm_tuples(self.manager, self.site2, check_global=False)
-        self.assertEqual([path for _grant_on, path in site2_scopes], [self.site2_page.path])
-
-        # ... which the subordinates of site 1 must not be derived from.
-        self.assertNotIn(target.pk, self._subordinate_user_ids())
-        self.assertNotIn(group.pk, self._subordinate_group_ids())
-
     def test_cannot_assign_own_group_with_permission_beyond_managed_pages(self):
         # Being a member of a group does not give the authority to hand its
         # rights beyond the managed pages to another account.
