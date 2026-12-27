@@ -10,7 +10,7 @@ from django.utils.cache import (
 from django.utils.encoding import iri_to_uri
 from django.utils.timezone import now
 
-from cms.cache import _get_cache_key, _get_cache_version, _set_cache_version, _touch_cache_version
+from cms.cache import _get_cache_key, _get_cache_version, _touch_cache_version
 from cms.constants import EXPIRE_NOW, MAX_EXPIRATION_TTL
 from cms.toolbar.utils import get_toolbar_from_request
 from cms.utils.compat.response import get_response_headers
@@ -168,7 +168,7 @@ def set_xframe_cache(page, xframe_options):
     from django.core.cache import cache
 
     cache.set("cms:xframe_options:%s" % page.pk, xframe_options, version=_get_cache_version())
-    _set_cache_version(_get_cache_version())
+    _touch_cache_version()
 
 
 def _page_url_key(page_lookup, lang, site_id):
@@ -184,7 +184,7 @@ def set_page_url_cache(page_lookup, lang, site_id, url):
         get_cms_setting("CACHE_DURATIONS")["content"],
         version=_get_cache_version(),
     )
-    _set_cache_version(_get_cache_version())
+    _touch_cache_version()
 
 
 def get_page_url_cache(page_lookup, lang, site_id):
