@@ -4,7 +4,7 @@ from os.path import join
 
 from django.contrib.auth import get_user_model
 from django.contrib.sites.models import Site
-from django.db import IntegrityError, connection, models, router
+from django.db import IntegrityError, connection, models, router, transaction
 from django.db.models import Prefetch
 from django.db.models.base import ModelState
 from django.db.models.constraints import UniqueConstraint
@@ -26,6 +26,17 @@ from cms.utils.page import get_clean_username
 from menus.menu_pool import menu_pool
 
 logger = getLogger(__name__)
+
+
+def _lock_homepage_site(site_id):
+    # A site row exists even when there is no homepage. Lock it before reading
+    # the current home, including in the admin's permission check.
+    assert connection.in_atomic_block, "_lock_homepage_site requires an active transaction"
+    # Only lock where foreign-key checks from concurrent page creation can
+    # proceed. A plain FOR UPDATE can deadlock with a creator holding a tree
+    # root while homepage selection waits for that root.
+    if connection.features.has_select_for_no_key_update:
+        Site.objects.select_for_update(no_key=True).get(pk=site_id)
 
 
 def _lock_tree_roots(*pages):
@@ -231,12 +242,15 @@ class Page(MP_Node):
     def has_valid_url(self, language):
         return self.urls.filter(language=language, path__isnull=False).exists()
 
+    @transaction.atomic
     def set_as_homepage(self, user=None):
         """
         Sets the given page as the homepage.
         Updates the url paths for all affected pages.
-        Returns the old home page (if any).
+        Returns the new and old homepage trees.
         """
+        _lock_homepage_site(self.site_id)
+
         if user:
             changed_by = get_clean_username(user)
         else:
