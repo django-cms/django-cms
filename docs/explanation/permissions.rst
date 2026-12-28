@@ -384,14 +384,24 @@ selected — is not subordinate, because managing it would hand the
 manager rights on a site they do not manage. Such an account has to be
 managed by someone whose authority covers all of its sites, or by a
 superuser. Accounts holding no page or global permissions belong to no
-site and are subordinate to every such manager.
+site and are subordinate to every such manager. A permission entry with
+every right switched off grants nothing and counts as none.
+
+The page permissions of a page list the grants to subordinate users and
+groups only, as only those can be chosen there. A grant to any other
+account stays in place, but is not shown to the manager and cannot be
+changed or removed by them.
 
 Within the subordinate set, the manager can do almost everything a
 superuser could do to those accounts:
 
 * create new staff users (new page-users are made staff automatically);
 * grant and revoke any permission or group the manager *themselves*
-  holds — they cannot hand out rights they do not have;
+  holds — they cannot hand out rights they do not have. A group holding
+  page or global permissions beyond the manager's reach (on another
+  site, or outside the pages the manager controls) cannot be assigned
+  either: being a member of it does not give the authority to pass its
+  rights on;
 * edit account status fields, including ``is_staff`` (admin-login
   capability) and ``is_active`` (whether the account may log in at
   all).

@@ -15,7 +15,7 @@ from django.utils.cache import (
 from django.utils.encoding import iri_to_uri
 from django.utils.timezone import now
 
-from cms.cache import _get_cache_key, _get_cache_version, _set_cache_version
+from cms.cache import _get_cache_key, _get_cache_version, _touch_cache_version
 from cms.constants import EXPIRE_NOW, MAX_EXPIRATION_TTL
 from cms.toolbar.utils import get_toolbar_from_request
 from cms.utils import get_current_site
@@ -142,7 +142,11 @@ def set_page_cache(response: HttpResponse) -> HttpResponse:
             patch_response_headers(response, cache_timeout=ttl)
             patch_vary_headers(response, vary_on)
 
-            version = _get_cache_version()
+            # The version the request started with, see get_page_cache(). If
+            # the page cache was invalidated since (say, by a view restriction
+            # saved while this response was being rendered), the entries land
+            # under the outdated version, where they are never read.
+            version = getattr(request, "_cms_page_cache_version", None) or _get_cache_version()
             # We also store the absolute expiration timestamp to avoid
             # recomputing it on cache-reads.
             expires_datetime = timestamp + timedelta(seconds=ttl)
@@ -173,8 +177,9 @@ def set_page_cache(response: HttpResponse) -> HttpResponse:
                 ttl,
                 version=version,
             )
-            # See note in invalidate_cms_page_cache()
-            _set_cache_version(version)
+            # See note in invalidate_cms_page_cache(). The version must not be
+            # written back: that would undo an invalidation since it was read.
+            _touch_cache_version()
     return response
 
 
@@ -186,10 +191,18 @@ def get_page_cache(request: HttpRequest) -> tuple[bytes, Mapping[str, str], date
     headers are folded into the content key so the matching variant is
     returned. The cached value is the ``(content, headers, expires_datetime)``
     tuple stored by :func:`set_page_cache`, or ``None`` on a cache miss.
+
+    The cache version in effect is remembered on the request, so that
+    :func:`set_page_cache` stores the response under the version this request
+    started with.
     """
     from django.core.cache import cache
 
     version = _get_cache_version()
+    # Remembered for set_page_cache(): the response of this request is decided
+    # (page lookup, view permission check) and rendered after this point. It
+    # may only be stored under the version valid before all of that.
+    request._cms_page_cache_version = version
     # First resolve which headers (if any) the cached page varies on, then
     # build the content key from this request's values for those headers.
     vary_on = cache.get(_page_vary_headers_cache_key(request), version=version)
@@ -206,14 +219,15 @@ def get_xframe_cache(page: Page) -> int | None:
 def set_xframe_cache(page: Page, xframe_options: int) -> None:
     """Cache the resolved ``X-Frame-Options`` value for ``page``.
 
-    The cache version is re-written afterwards so the version key always
-    outlives the entries written against it (see
+    The lifespan of the cache version is extended afterwards, without writing
+    its value back, so the version key always outlives the entries written
+    against it and an invalidation in between is not undone (see
     :func:`cms.cache.invalidate_cms_page_cache`).
     """
     from django.core.cache import cache
 
     cache.set("cms:xframe_options:%s" % page.pk, xframe_options, version=_get_cache_version())
-    _set_cache_version(_get_cache_version())
+    _touch_cache_version()
 
 
 def _page_url_key(
@@ -245,8 +259,9 @@ def set_page_url_cache(
 ) -> None:
     """Cache the absolute ``url`` of a page for the ``content`` duration.
 
-    The cache version is re-written afterwards so the version key always
-    outlives the entries written against it (see
+    The lifespan of the cache version is extended afterwards, without writing
+    its value back, so the version key always outlives the entries written
+    against it and an invalidation in between is not undone (see
     :func:`cms.cache.invalidate_cms_page_cache`).
     """
     from django.core.cache import cache
@@ -257,7 +272,7 @@ def set_page_url_cache(
         get_cms_setting("CACHE_DURATIONS")["content"],
         version=_get_cache_version(),
     )
-    _set_cache_version(_get_cache_version())
+    _touch_cache_version()
 
 
 def get_page_url_cache(
