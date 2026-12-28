@@ -7,6 +7,7 @@ from django.db import transaction
 from cms.api import copy_plugins_to_language
 from cms.management.commands.subcommands.base import SubcommandsCommand
 from cms.models import EmptyPageContent, Page, PageContent, PageUrl, StaticPlaceholder
+from cms.models.pagemodel import _lock_homepage_site
 from cms.utils import get_language_list
 from cms.utils.page import get_available_slug
 from cms.utils.plugins import copy_plugins_to_placeholder
@@ -190,6 +191,9 @@ class CopySiteCommand(SubcommandsCommand):
         )
 
         with transaction.atomic():
+            # Match homepage selection's site-before-tree lock order, including
+            # when the source homepage is copied after other root pages.
+            _lock_homepage_site(to_site.pk)
             for page in pages:
                 new_page = page.copy_with_descendants(
                     target_page=None,
