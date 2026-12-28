@@ -208,9 +208,10 @@ edit mode, or plugins that opt out — the remaining cache layers
 
 **On a cache miss,** the CMS proceeds to render the page (Steps 6–8).
 After rendering, ``set_page_cache()`` stores the result: it gathers
-all placeholders that were rendered, computes the effective TTL as the
-shortest across all placeholders, collects the union of Vary headers,
-and writes ``(content, headers, expires_datetime)`` to the cache. The
+all placeholders that are part of the response — those rendered from
+their plugins as well as those served from the placeholder cache —
+computes the effective TTL as the shortest across all placeholders,
+collects the union of Vary headers, and writes ``(content, headers, expires_datetime)`` to the cache. The
 absolute expiry timestamp is stored so that future reads can
 recalculate ``max-age`` without recomputing each placeholder's TTL.
 
@@ -269,7 +270,8 @@ returns an HTML fragment. Context flows from parent to child through
 the :setting:`CMS_PLUGIN_CONTEXT_PROCESSORS` pipeline.
 
 **Plugin-level cache control.** Each plugin class can influence the
-placeholder cache through two methods:
+placeholder cache — and, through its placeholder, the page cache —
+through two methods:
 
 ``get_cache_expiration(request, instance, placeholder)``
     Returns a TTL in seconds for this plugin instance. The placeholder
@@ -280,6 +282,9 @@ placeholder cache through two methods:
 ``get_vary_cache_on(request, instance, placeholder)``
     Returns a list of HTTP header names to vary on — for example
     ``['User-Agent']`` for a plugin that renders differently on mobile.
+    Both the placeholder cache and the page cache keep a separate entry
+    for each combination of values of these headers, and the response
+    lists them in its ``Vary`` header.
 
 The legacy ``cache = False`` attribute on a ``CMSPluginBase`` subclass
 causes the plugin to return ``EXPIRE_NOW``, which disables the page
@@ -373,7 +378,7 @@ Cache layers at a glance
      - Version bump on slug/move
    * - **Page cache**
      - Django cache
-     - (site, lang, path hash)
+     - (site, lang, path hash, tz, vary)
      - ``min(content, min ph TTL)``
      - ``invalidate_cms_page_cache()``
    * - **Placeholder cache**

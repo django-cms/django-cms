@@ -508,6 +508,73 @@ class CacheTestCase(CMSTestCase):
             self.assertContains(response_fr, "$$$FR$$$")
             self.assertNotContains(response_fr, "$$$US$$$")
 
+    def _page_cache_only_settings(self):
+        # Ensure that we're testing the CMS page cache, not Django's MW cache.
+        exclude = [
+            "django.middleware.cache.UpdateCacheMiddleware",
+            "django.middleware.cache.FetchFromCacheMiddleware",
+        ]
+        return self.settings(MIDDLEWARE=[mw for mw in settings.MIDDLEWARE if mw not in exclude])
+
+    def test_page_cache_varies_on_vary_headers_of_cached_placeholder(self):
+        """A placeholder served from the placeholder cache must still
+        contribute its plugins' vary headers to the page cache.
+
+        The same page requested under another URL (e.g., with a query string)
+        misses the page cache but hits the placeholder cache. The page stored
+        for that URL must not lose the vary headers, or it is served to every
+        subsequent visitor regardless of their header values.
+        """
+        try:
+            plugin_pool.register_plugin(VaryCacheOnPlugin)
+        except PluginAlreadyRegistered:
+            pass
+        self.addCleanup(plugin_pool.unregister_plugin, VaryCacheOnPlugin)
+
+        with self._page_cache_only_settings():
+            page = create_page("vary page", "nav_playground.html", "en")
+            placeholder = page.get_placeholders("en").filter(slot="body")[0]
+            add_plugin(placeholder, "VaryCacheOnPlugin", "en")
+            url = page.get_absolute_url()
+
+            # Fills the placeholder cache (and the page cache for this URL).
+            response = self.client.get(url + "?utm=mail", headers={"country-code": "US"})
+            self.assertContains(response, "$$$US$$$")
+            self.assertIn("country-code", response["Vary"])
+
+            # Another URL: the page is built again, now from the cached placeholder.
+            response = self.client.get(url, headers={"country-code": "US"})
+            self.assertContains(response, "$$$US$$$")
+            self.assertIn("country-code", response["Vary"])
+
+            # A visitor with another header value must not get that variant.
+            response = self.client.get(url, headers={"country-code": "FR"})
+            self.assertContains(response, "$$$FR$$$")
+            self.assertNotContains(response, "$$$US$$$")
+            self.assertIn("country-code", response["Vary"])
+
+    def test_page_cache_expiration_respects_cached_placeholder(self):
+        """A placeholder served from the placeholder cache must still limit
+        the lifetime of the page in the page cache."""
+        try:
+            plugin_pool.register_plugin(TTLCacheExpirationPlugin)
+        except PluginAlreadyRegistered:
+            pass
+        self.addCleanup(plugin_pool.unregister_plugin, TTLCacheExpirationPlugin)
+
+        with self._page_cache_only_settings():
+            page = create_page("ttl page", "nav_playground.html", "en")
+            placeholder = page.get_placeholders("en").filter(slot="body")[0]
+            add_plugin(placeholder, "TTLCacheExpirationPlugin", "en")
+            url = page.get_absolute_url()
+
+            response = self.client.get(url + "?utm=mail")
+            self.assertIn("max-age=50", response["Cache-Control"])
+
+            # Built from the cached placeholder: still only valid for 50 seconds.
+            response = self.client.get(url)
+            self.assertIn("max-age=50", response["Cache-Control"])
+
     def test_no_page_cache_on_toolbar_edit(self):
         with self.settings(CMS_PAGE_CACHE=True):
             superuser = self.get_superuser()

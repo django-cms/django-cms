@@ -271,6 +271,19 @@ class ContentRenderer(BaseRenderer):
             # User has opted to use the cache
             # and there is something in the cache
             restore_sekizai_context(context, cached_value["sekizai"])
+            if placeholder.pk not in self._rendered_placeholders:
+                # A placeholder served from the placeholder cache is still part
+                # of the response: the page cache asks every rendered
+                # placeholder for its vary headers and its expiration. Leaving
+                # it out would store the page without them.
+                self._rendered_placeholders[placeholder.pk] = RenderedPlaceholder(
+                    placeholder=placeholder,
+                    language=language,
+                    site_id=self.current_site.pk,
+                    cached=True,
+                    editable=False,
+                    has_content=bool(cached_value["content"]),
+                )
             return mark_safe(cached_value["content"])
 
         context.push()

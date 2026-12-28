@@ -4,6 +4,7 @@ from django.contrib.auth import get_user_model
 from django.contrib.contenttypes.models import ContentType
 from django.db import connection
 from django.forms.models import model_to_dict
+from django.test import skipUnlessDBFeature
 from django.test.utils import CaptureQueriesContext, override_settings
 
 from cms.api import add_plugin, create_page
@@ -617,6 +618,65 @@ class PlaceholderAdminSecurityTestCase(CMSTestCase):
         # No cycle: parent stays at the root, child stays under parent.
         self.assertIsNone(parent.parent_id)
         self.assertEqual(child.parent_id, parent.pk)
+
+    @skipUnlessDBFeature("has_select_for_update")
+    def test_move_plugin_locks_source_and_target_placeholder(self):
+        """Concurrent moves must be serialized: the check against cyclic
+        reparenting is only valid while no other request changes the tree.
+        Both placeholders are locked, in pk order, before the tree is read."""
+        superuser = self.get_superuser()
+        source = Placeholder.objects.create(slot="source")
+        target = Placeholder.objects.create(slot="target")
+        plugin = add_plugin(source, "LinkPlugin", "en", name="link", external_link="https://example.com")
+        endpoint = self.get_move_plugin_uri(plugin)
+        with self.login_user_context(superuser):
+            data = {
+                "plugin_id": plugin.pk,
+                "placeholder_id": target.pk,
+                "target_language": "en",
+                "target_position": 1,
+            }
+            with CaptureQueriesContext(connection) as queries:
+                response = self.client.post(endpoint, data)
+        self.assertEqual(response.status_code, 200)
+
+        plugin_table = connection.ops.quote_name(CMSPlugin._meta.db_table)
+        placeholder_table = connection.ops.quote_name(Placeholder._meta.db_table)
+        statements = [query["sql"] for query in queries]
+        locks = [
+            index
+            for index, sql in enumerate(statements)
+            if f"FROM {placeholder_table}" in sql and "UPDATE" in sql.rpartition("FOR ")[2] and "FOR " in sql
+        ]
+        self.assertEqual(len(locks), 1, statements)
+        # Only the lookup of the plugin's placeholder may precede the lock.
+        plugin_reads = [index for index, sql in enumerate(statements) if f"FROM {plugin_table}" in sql]
+        self.assertEqual([index for index in plugin_reads if index < locks[0]], plugin_reads[:1])
+
+    def test_move_plugin_rejected_if_moved_before_lock(self):
+        """If another request moved the plugin to another placeholder before
+        the locks were taken, they do not cover its tree: reject the move."""
+        from cms.admin.placeholderadmin import PlaceholderAdmin
+
+        superuser = self.get_superuser()
+        placeholder = Placeholder.objects.create(slot="source")
+        other = Placeholder.objects.create(slot="other")
+        parent = add_plugin(placeholder, "LinkPlugin", "en", name="parent", external_link="https://example.com")
+        plugin = add_plugin(placeholder, "LinkPlugin", "en", name="link", external_link="https://example.com")
+        endpoint = self.get_move_plugin_uri(plugin)
+        with patch.object(PlaceholderAdmin, "_lock_placeholders_for_move", return_value=other.pk):
+            with self.login_user_context(superuser):
+                data = {
+                    "plugin_id": plugin.pk,
+                    "target_language": "en",
+                    "target_position": 2,
+                    "plugin_parent": parent.pk,
+                }
+                response = self.client.post(endpoint, data)
+
+        self.assertEqual(response.status_code, 400)
+        plugin.refresh_from_db()
+        self.assertIsNone(plugin.parent_id)
 
     def test_move_plugin_rejected_into_disallowed_slot(self):
         """A plugin with allowed_slots cannot be moved into a slot it does not allow."""

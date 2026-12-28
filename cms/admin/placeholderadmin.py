@@ -8,7 +8,7 @@ from django.contrib.admin.helpers import AdminForm
 from django.contrib.admin.options import IS_POPUP_VAR
 from django.contrib.admin.utils import flatten_fieldsets, get_deleted_objects
 from django.core.exceptions import PermissionDenied
-from django.db import models, transaction
+from django.db import connection, models, transaction
 from django.http import (
     HttpResponse,
     HttpResponseBadRequest,
@@ -324,6 +324,28 @@ class PlaceholderAdmin(BaseEditableAdminMixin, admin.ModelAdmin):
         plugin_class = plugin_pool.get_plugin(plugin_type)
         real_queryset = plugin_class.get_render_queryset().select_related('parent', 'placeholder')
         return get_object_or_404(real_queryset, pk=plugin_id)
+
+    def _lock_placeholders_for_move(self, plugin_id, target_placeholder_id=None):
+        """
+        Takes row-level locks on the placeholder a plugin lives in and, if
+        given, the placeholder it is moved to. Returns the pk of the plugin's
+        placeholder at the time the locks were requested (``None`` if the
+        plugin does not exist).
+
+        Two moves touching the same placeholder(s) then run one after the
+        other. The locks are taken in pk order, so that two moves in opposite
+        directions do not deadlock on them. Must be called inside a
+        transaction; a no-op on databases without row-level locks.
+        """
+        source_placeholder_id = (
+            CMSPlugin.objects.filter(pk=plugin_id).values_list("placeholder_id", flat=True).first()
+        )
+        pks = sorted({pk for pk in (source_placeholder_id, target_placeholder_id) if pk})
+        # Where available, do not block the foreign-key checks of concurrent
+        # plugin writes: those only need the placeholder row to keep existing.
+        no_key = connection.features.has_select_for_no_key_update
+        list(Placeholder.objects.filter(pk__in=pks).order_by("pk").select_for_update(no_key=no_key))
+        return source_placeholder_id
 
     def has_add_plugin_permission(self, request, placeholder, plugin_type):
         return placeholder.has_add_plugin_permission(request.user, plugin_type)
@@ -764,10 +786,25 @@ class PlaceholderAdmin(BaseEditableAdminMixin, admin.ModelAdmin):
         except TypeError:
             raise RuntimeError("'plugin_id' is a required parameter.")
 
-        plugin = self._get_plugin_from_id(plugin_id)
-
         if request.POST.get('placeholder_id'):
             placeholder_id = get_int(request.POST.get('placeholder_id'))
+        else:
+            placeholder_id = None
+
+        # Serialize concurrent moves before anything is read from the plugin
+        # tree. The checks below (most notably the one against moving a plugin
+        # into its own subtree) are only valid as long as no other request
+        # changes the tree between the check and the write.
+        source_placeholder_id = self._lock_placeholders_for_move(plugin_id, placeholder_id)
+
+        plugin = self._get_plugin_from_id(plugin_id)
+
+        if plugin.placeholder_id != source_placeholder_id:
+            # Moved to another placeholder between the lookup and the lock:
+            # the lock taken does not cover the plugin's tree anymore.
+            return HttpResponseBadRequest("The plugin has been moved by another request. Please reload the page.")
+
+        if placeholder_id:
             placeholder = Placeholder.objects.get(pk=placeholder_id)
             assert plugin.placeholder_id != placeholder_id
         else:
