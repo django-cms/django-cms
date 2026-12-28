@@ -127,19 +127,21 @@ def get_main_language_page_content_template(new_page):
 # Permission actions managed by the CMS permission forms (Django's defaults).
 CMS_PERMISSION_ACTIONS = ("add", "change", "delete")
 
-# Maps each ``can_<action>_<name>`` permission group to the model whose
-# permission governs it. Used to render, read and authorize the checkboxes.
+# Maps each ``can_<action>_<name>`` permission group to the model(s) whose
+# permission governs it. Used to render, read, authorize and save the
+# checkboxes. ``PageUserGroup`` shares the ``pageuser`` field with ``PageUser``
+# but has its own content type: the checkbox stands for both permissions, so
+# both are (un)assigned together and both are required to manage it.
 CMS_PERMISSION_MODELS = (
     (Page, "page"),
     (PageUser, "pageuser"),
+    (PageUserGroup, "pageuser"),
     (PagePermission, "pagepermission"),
 )
 
 
 def save_permissions(data, obj):
-    # ``PageUserGroup`` shares the ``pageuser`` field with ``PageUser`` but has
-    # its own content type, so the permission must be (un)assigned on both.
-    models = (*CMS_PERMISSION_MODELS, (PageUserGroup, "pageuser"))
+    models = CMS_PERMISSION_MODELS
 
     if not obj.pk:
         # save obj, otherwise we can't assign permissions to him
@@ -1525,6 +1527,10 @@ class GenericCmsPermissionForm(forms.ModelForm):
         Dropping the unauthorized entries here means they are neither granted
         nor revoked, so any existing value the manager may not touch is left
         untouched as well.
+
+        A field shared by several models (``can_*_pageuser`` covers both
+        ``PageUser`` and ``PageUserGroup``) is dropped unless the manager holds
+        the permission on each of them, since saving it writes all of them.
         """
         user = self._current_user
         for model, name in CMS_PERMISSION_MODELS:
@@ -1546,7 +1552,10 @@ class GenericCmsPermissionForm(forms.ModelForm):
             permissions = permission_accessor.filter(content_type=content_type).values_list("codename", flat=True)
             for key in CMS_PERMISSION_ACTIONS:
                 codename = get_permission_codename(key, model._meta)
-                initials[f"can_{key}_{name}"] = codename in permissions
+                field = f"can_{key}_{name}"
+                # A field shared by several models is only set if the
+                # permission is held on each of them.
+                initials[field] = initials.get(field, True) and codename in permissions
         return initials
 
     def save(self, commit=True):
