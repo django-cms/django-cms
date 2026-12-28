@@ -665,3 +665,81 @@ class ExtensionAdminPagePermissionTestCase(CMSTestCase):
                 with self.assertRaises(PermissionDenied):
                     model_admin.delete_queryset(request, model.objects.all())
                 self.assertTrue(model.objects.filter(pk=other.pk).exists())
+
+
+@override_settings(CMS_PERMISSION=False)
+class ExtensionAdminWithoutCMSPermissionTestCase(CMSTestCase):
+    """Without CMS_PERMISSION the extension admins require the ``change_page`` model permission."""
+
+    extension_permissions = [
+        'add_mypageextension', 'change_mypageextension', 'delete_mypageextension',
+        'add_mypagecontentextension', 'change_mypagecontentextension', 'delete_mypagecontentextension',
+    ]
+
+    def setUp(self):
+        self.page = create_page('A Page', 'nav_playground.html', 'en', created_by=self.get_superuser())
+        self.cases = [
+            (
+                'mypageextension',
+                MyPageExtension.objects.create(extended_object=self.page, extra='TOPSECRET'),
+            ),
+            (
+                'mypagecontentextension',
+                MyPageContentExtension.objects.create(
+                    extended_object=self.page.get_content_obj('en'), extra_title='TOPSECRET'
+                ),
+            ),
+        ]
+
+    def _get_user(self, username, *extra_permissions):
+        user = self._create_user(username, is_staff=True)
+        user.user_permissions.add(*Permission.objects.filter(
+            codename__in=[*self.extension_permissions, *extra_permissions]
+        ))
+        return user
+
+    def _bulk_delete(self, name, extension):
+        return self.client.post(
+            admin_reverse(f'extensionapp_{name}_changelist'),
+            {'action': 'delete_selected', '_selected_action': [extension.pk], 'post': 'yes'},
+        )
+
+    def test_user_without_change_page_permission(self):
+        user = self._get_user('no_change_page')
+        request = self.get_request()
+        request.user = user
+        with self.login_user_context(user):
+            for name, extension in self.cases:
+                model = type(extension)
+                with self.subTest(model=name):
+                    response = self.client.get(admin_reverse(f'extensionapp_{name}_change', args=(extension.pk,)))
+                    self.assertEqual(response.status_code, 403)
+
+                    response = self.client.get(
+                        admin_reverse(f'extensionapp_{name}_add') + f'?extended_object={extension.extended_object.pk}'
+                    )
+                    self.assertEqual(response.status_code, 403)
+
+                    response = self.client.get(admin_reverse(f'extensionapp_{name}_changelist'))
+                    self.assertEqual(list(response.context['cl'].result_list), [])
+
+                    self._bulk_delete(name, extension)
+                    self.assertTrue(model.objects.filter(pk=extension.pk).exists())
+
+                    with self.assertRaises(PermissionDenied):
+                        admin.site._registry[model].delete_queryset(request, model.objects.all())
+                    self.assertTrue(model.objects.filter(pk=extension.pk).exists())
+
+    def test_user_with_change_page_permission(self):
+        with self.login_user_context(self._get_user('change_page', 'change_page')):
+            for name, extension in self.cases:
+                model = type(extension)
+                with self.subTest(model=name):
+                    response = self.client.get(admin_reverse(f'extensionapp_{name}_change', args=(extension.pk,)))
+                    self.assertContains(response, 'TOPSECRET')
+
+                    response = self.client.get(admin_reverse(f'extensionapp_{name}_changelist'))
+                    self.assertEqual(list(response.context['cl'].result_list), [extension])
+
+                    self._bulk_delete(name, extension)
+                    self.assertFalse(model.objects.filter(pk=extension.pk).exists())
