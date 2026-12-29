@@ -92,8 +92,8 @@ def get_main_language_page_content_template(new_page):
 # Permission actions managed by the CMS permission forms (Django's defaults).
 CMS_PERMISSION_ACTIONS = permission_checks.CMS_PERMISSION_ACTIONS
 
-# Maps each ``can_<action>_<name>`` permission group to the model whose
-# permission governs it. Used to render, read and authorize the checkboxes.
+# Maps each ``can_<action>_<name>`` permission group to the models whose
+# permissions govern it. Used to read and authorize the checkboxes.
 CMS_PERMISSION_MODELS = permission_checks.cms_permission_models()
 
 
@@ -1065,6 +1065,39 @@ class ViewRestrictionInlineAdminForm(BasePagePermissionInlineAdminForm):
     def clean_can_view(self):
         return True
 
+    def clean(self):
+        cleaned_data = super().clean()
+        user = self._current_user
+        page = self._page
+        if user is None or page is None or user.is_superuser:
+            return cleaned_data
+        # Anyone may be named in a pure view restriction. A row that also
+        # stores editing rights is a grant: handing it to another recipient
+        # follows the rule of the permission inline, subordinates only.
+        carries_editing_rights = any(
+            getattr(self.instance, flag)
+            for flag in PagePermission.get_all_permissions()
+            if flag != "can_view"
+        )
+        if not carries_editing_rights:
+            return cleaned_data
+        site = Site.objects._get_site_by_id(page.site_id)
+        for field, subordinates in (
+            ("user", get_subordinate_users),
+            ("group", get_subordinate_groups),
+        ):
+            recipient = cleaned_data.get(field)
+            if (
+                field in self.changed_data
+                and recipient is not None
+                and not subordinates(user, site).filter(pk=recipient.pk).exists()
+            ):
+                self.add_error(field, forms.ValidationError(
+                    self.fields[field].error_messages["invalid_choice"],
+                    code="invalid_choice",
+                ))
+        return cleaned_data
+
 
 class GlobalPagePermissionAdminForm(BasePermissionAdminForm):
     """Admin form for site-wide page permissions.
@@ -1154,8 +1187,7 @@ class GenericCmsPermissionForm(forms.ModelForm):
     can_change_page = forms.BooleanField(label=_("Change"), required=False, initial=True)
     can_delete_page = forms.BooleanField(label=_("Delete"), required=False)
 
-    # pageuser is for pageuser & group - they are combined together,
-    # and read out from PageUser model
+    # Each checkbox grants or revokes the action on both PageUser and PageUserGroup.
     can_add_pageuser = forms.BooleanField(label=_("Add"), required=False)
     can_change_pageuser = forms.BooleanField(label=_("Change"), required=False)
     can_delete_pageuser = forms.BooleanField(label=_("Delete"), required=False)
@@ -1163,10 +1195,6 @@ class GenericCmsPermissionForm(forms.ModelForm):
     can_add_pagepermission = forms.BooleanField(label=_("Add"), required=False)
     can_change_pagepermission = forms.BooleanField(label=_("Change"), required=False)
     can_delete_pagepermission = forms.BooleanField(label=_("Delete"), required=False)
-
-    # Maps the ``can_<action>_<name>`` permission fields to the model whose
-    # permission they grant. Mirrors ``save_permissions`` and the fieldsets
-    # rendered by ``PageUserGroupAdmin``/``PageUserAdmin``.
 
     def __init__(self, *args, **kwargs):
         instance = kwargs.get("instance")
@@ -1235,6 +1263,10 @@ class GenericCmsPermissionForm(forms.ModelForm):
         Dropping the unauthorized entries here means they are neither granted
         nor revoked, so any existing value the manager may not touch is left
         untouched as well.
+
+        A field shared by several models (``can_*_pageuser`` covers both
+        ``PageUser`` and ``PageUserGroup``) is dropped unless the manager holds
+        the permission on each of them, since saving it writes all of them.
         """
         user = self._current_user
         for model, name in CMS_PERMISSION_MODELS:
@@ -1256,7 +1288,10 @@ class GenericCmsPermissionForm(forms.ModelForm):
             permissions = permission_accessor.filter(content_type=content_type).values_list("codename", flat=True)
             for key in CMS_PERMISSION_ACTIONS:
                 codename = get_permission_codename(key, model._meta)
-                initials[f"can_{key}_{name}"] = codename in permissions
+                field = f"can_{key}_{name}"
+                # A field shared by several models is only set if the
+                # permission is held on each of them.
+                initials[field] = initials.get(field, True) and codename in permissions
         return initials
 
     def save(self, commit=True):

@@ -21,7 +21,7 @@ from django.utils.translation import gettext_lazy as _lazy
 from cms import operations
 from cms.operations import Argument, Operation, Result, register_operation
 from cms.permissions.checks import CMS_PERMISSION_ACTIONS, cms_permission_models
-from cms.permissions.models import GlobalPagePermission, PageUser, PageUserGroup
+from cms.permissions.models import GlobalPagePermission, PageUser
 from cms.shared.operations import OperationContext, operation
 
 __all__ = [
@@ -57,7 +57,7 @@ def set_user_permissions(data, obj, *, context: OperationContext) -> Model:
         if not obj.pk:
             obj.save()
         accessor = permission_accessor(obj)
-        for model, name in (*cms_permission_models(), (PageUserGroup, "pageuser")):
+        for model, name in cms_permission_models():
             content_type = ContentType.objects.get_for_model(model)
             for action in CMS_PERMISSION_ACTIONS:
                 field = f"can_{action}_{name}"

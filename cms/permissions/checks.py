@@ -15,7 +15,7 @@ from django.core.exceptions import PermissionDenied, ValidationError
 from django.utils.translation import gettext_lazy as _
 
 from cms import operations
-from cms.permissions.models import GlobalPagePermission, PagePermission, PageUser
+from cms.permissions.models import GlobalPagePermission, PagePermission, PageUser, PageUserGroup
 from cms.shared.checks import PERMISSION, VALIDATION, register_core_check
 
 #: The CMS model permissions a user or group form manages: ``can_<action>_<name>``.
@@ -25,7 +25,13 @@ CMS_PERMISSION_ACTIONS = ("add", "change", "delete")
 def cms_permission_models():
     from cms.pages.models.page import Page
 
-    return ((Page, "page"), (PageUser, "pageuser"), (PagePermission, "pagepermission"))
+    # The shared checkbox writes both permissions and requires both to manage it.
+    return (
+        (Page, "page"),
+        (PageUser, "pageuser"),
+        (PageUserGroup, "pageuser"),
+        (PagePermission, "pagepermission"),
+    )
 
 
 # Users and groups

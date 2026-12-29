@@ -1057,6 +1057,15 @@ class GrantServiceTest(CMSTestCase):
         with self.assertRaises(TypeError):
             permission_services.set_user_permissions({"can_add_page": True}, self.staff.user)
 
+    def test_shared_user_permission_requires_group_permission(self):
+        from cms.permissions.models import PageUserGroup
+
+        self.add_permission(self.staff.user, "add_pageuser")
+        group = PageUserGroup(name="new", created_by=self.staff.user)
+        with self.assertRaises(PermissionDenied):
+            permission_services.set_user_permissions({"can_add_pageuser": True}, group, context=self.staff)
+        self.assertIsNone(group.pk)
+
     def test_a_system_context_grants_without_permission_checks(self):
         target = self._create_user("target", is_staff=True)
 
