@@ -439,6 +439,15 @@ any editing rights stored on the same grant are checked as well.
 Recipient user IDs are validated against the manager's subordinate users,
 including when the admin uses a raw-ID widget.
 
+A view restriction can name any user or group. Giving someone read access
+does not make their account subordinate to the manager. If a restriction
+also grants editing rights, the manager can only transfer it to a subordinate.
+
+A user or group created by the manager remains subordinate when named in a
+view restriction on a page the manager administers. A restriction on a page
+outside that scope ends the relationship, since control of the account
+would give the manager read access to that page.
+
 The same rules apply outside the admin: the page permission service, used by
 the admin, :mod:`cms.api` and other callers acting on behalf of a user, refuses
 grants the acting user may not hand out, and changes to or deletions of grants
