@@ -6,6 +6,7 @@ from django.contrib.auth import get_user_model
 from django.contrib.auth.admin import UserAdmin
 from django.contrib.sites.models import Site
 from django.db import OperationalError, ProgrammingError
+from django.db.models import Q
 from django.utils.translation import gettext_lazy as _
 
 from cms.admin.forms import (
@@ -15,6 +16,7 @@ from cms.admin.forms import (
 )
 from cms.exceptions import NoPermissionsException
 from cms.models import GlobalPagePermission, PagePermission
+from cms.models.permissionmodels import ACCESS_CHOICES
 from cms.utils import page_permissions, permissions
 from cms.utils.conf import get_cms_setting
 from cms.utils.helpers import classproperty
@@ -90,7 +92,7 @@ class PagePermissionInlineAdmin(TabularInline):
         permissions which are available for him. E.g. if user does not haves
         can_change flag, he can't change assign can_change permissions.
         """
-        exclude = self.exclude or []
+        exclude = list(self.exclude or [])
         if obj:
             user = request.user
             if not obj.has_add_permission(user):
@@ -105,11 +107,39 @@ class PagePermissionInlineAdmin(TabularInline):
                 exclude.append('can_move_page')
 
         kwargs['exclude'] = exclude
-        self.form._page = obj
         formset_cls = super().get_formset(request, obj=obj, **kwargs)
+        formset_cls.form._page = obj
+        formset_cls.form._current_user = request.user
         qs = self.get_queryset(request)
         if obj is not None:
             qs = qs.filter(page=obj)
+        # Preserving hidden flags alone would let a manager transfer them via
+        # user/group, change their scope via grant_on, or revoke them by deleting
+        # the row. Like global grants, these rows must be outside the manager's
+        # editable queryset. Django also uses this queryset to resolve posted
+        # inline IDs, so crafted edits and deletions cannot reach them.
+        qs = qs.filter(**{
+            field: False for field in exclude
+            if field in self.model.get_all_permissions()
+        })
+        if obj is not None:
+            allowed = Q(pk__in=[])
+            for scope, _label in ACCESS_CHOICES:
+                grantable = permissions.get_grantable_page_permissions(request.user, obj, scope)
+                if 'can_change_permissions' in grantable:
+                    allowed |= Q(grant_on=scope, **{
+                        field: False for field in self.model.get_all_permissions()
+                        if field not in grantable
+                    })
+            qs = qs.filter(allowed)
+            if not self.show_with_view_permissions and not request.user.is_superuser:
+                # The form offers subordinate users and groups only. The row of
+                # any other account could not be submitted unchanged: it would
+                # fail validation and block saving the page's permissions.
+                qs = qs.filter(
+                    Q(user__isnull=True) | Q(user__in=permissions.get_subordinate_users(request.user, obj.site)),
+                    Q(group__isnull=True) | Q(group__in=permissions.get_subordinate_groups(request.user, obj.site)),
+                )
         formset_cls._queryset = qs
         return formset_cls
 
@@ -145,6 +175,40 @@ class GlobalPagePermissionAdmin(admin.ModelAdmin):
         if threshold:
             filter_copy.remove('user')
         return filter_copy
+
+    def get_queryset(self, request):
+        """Show a delegated manager only the grants within their reach.
+
+        The write path is scoped by ``_can_manage_grant``; without the same
+        boundary on the read path the changelist, the read-only change view and
+        the history would disclose the grants of every site to a manager of a
+        single one. Visible are the user's own grants and those covering only
+        sites they manage permissions on. A grant without sites applies to every
+        site, so it takes an equally unrestricted manager to see it.
+        """
+        qs = super().get_queryset(request)
+        user = request.user
+        if user.is_superuser or not get_cms_setting('PERMISSION'):
+            return qs
+
+        own = GlobalPagePermission.objects.with_user(user)
+        managing = own.filter(can_change_permissions=True)
+        if 'can_change_permissions' not in permissions._flags_with_django_permissions(user):
+            # As on the write path, the CMS flag alone does not make a manager:
+            # it takes the Django permissions the page action requires, too.
+            managing = managing.none()
+        if managing.filter(sites__isnull=True).exists():
+            return qs
+
+        managed_site_ids = managing.values_list('sites', flat=True)
+        in_scope = (
+            GlobalPagePermission.objects
+            .filter(sites__isnull=False)
+            .exclude(sites__in=Site.objects.exclude(pk__in=managed_site_ids))
+        )
+        # Filtering on primary keys keeps the many-to-many joins out of the
+        # changelist query, which would otherwise repeat rows.
+        return qs.filter(Q(pk__in=own.values('pk')) | Q(pk__in=in_scope.values('pk')))
 
     def get_exclude(self, request, obj=None):
         """Offer only the ``can_*`` flags the acting user may hand out.

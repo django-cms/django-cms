@@ -838,6 +838,126 @@ describe('CMS.StructureBoard', function() {
         });
     });
 
+    describe('dragging container plugins (#8949)', function() {
+        let board;
+
+        beforeEach(function() {
+            CMS.API.locked = false;
+            spyOn(Plugin, '_hideSettingsMenu');
+        });
+
+        afterEach(function() {
+            board.ui.sortables.nestedSortable('destroy');
+            board.ui.doc.off('keyup.cms.interrupt');
+            fixture.cleanup();
+        });
+
+        function setupContainers(populated, allowNesting) {
+            fixture.set(
+                '<style>' +
+                    '.cms-draggables.cms-hidden { display: none !important; }' +
+                    '.cms-draggable { display: block !important; }' +
+                    '.cms-droppable { height: 0; }' +
+                '</style>' +
+                '<div class="cms-structure-content" style="position: fixed; top: 40px; left: 40px; width: 500px">' +
+                '<div class="cms-placeholder-8949"></div>' +
+                '<div class="cms-dragarea cms-dragarea-8949"><div id="container-plugins" class="cms-draggables">' +
+                [1, 2, 3].map(id =>
+                    `<div class="cms-draggable cms-draggable-${id}">` +
+                    `<div class="cms-dragitem" style="height: 40px">Container ${id}</div>` +
+                    '<div class="cms-draggables cms-hidden" style="padding-left: 20px">' +
+                    (populated ? '<div class="cms-draggable"><div class="cms-dragitem">Child</div></div>' : '') +
+                    '</div></div>'
+                ).join('') + '</div></div></div>'
+            );
+            $('.cms-placeholder-8949').data('cms', { plugin_restriction: ['ContainerPlugin'] });
+            $('#container-plugins > .cms-draggable').data('cms', {
+                plugin_type: 'ContainerPlugin',
+                plugin_restriction: allowNesting ? ['ContainerPlugin'] : ['TextPlugin']
+            });
+            StructureBoard._initializeGlobalHandlers();
+            board = Object.create(StructureBoard.prototype);
+            board.ui = {
+                content: $('.cms-structure-content'),
+                sortables: $('.cms-draggables'),
+                window: $(window),
+                doc: $(document)
+            };
+            board._drag();
+            board.ui.sortables.nestedSortable('option', { delay: 0, scroll: false });
+        }
+
+        function dragThirdContainer(target, horizontalMovement = 0) {
+            const item = $('.cms-draggable-3 > .cms-dragitem');
+            const start = item.offset();
+            const destination = $(`.cms-draggable-${target} > .cms-dragitem`).offset();
+            const startX = start.left + 80;
+            const startY = start.top + 20;
+
+            item.trigger(new $.Event('mousedown', { which: 1, pageX: startX, pageY: startY }));
+            for (let step = 1; step <= 20; step++) {
+                $(document).trigger(new $.Event('mousemove', {
+                    which: 1,
+                    pageX: startX + horizontalMovement * step / 20,
+                    pageY: startY + (destination.top + 8 - startY) * step / 20
+                }));
+            }
+            $(document).trigger(new $.Event('mouseup'));
+        }
+
+        [false, true].forEach(populated => {
+            it(`reorders ${populated ? 'populated' : 'empty'} containers without nesting`, function() {
+                setupContainers(populated, false);
+                dragThirdContainer(2);
+                expect($('#container-plugins').children('.cms-draggable').map((i, el) => board.getId($(el))).get())
+                    .toEqual(['1', '3', '2']);
+            });
+        });
+
+        it('moves an empty container to first position', function() {
+            setupContainers(false, false);
+            dragThirdContainer(1);
+            expect($('#container-plugins > .cms-draggable').first()).toHaveClass('cms-draggable-3');
+        });
+
+        it('allows deliberate nesting into an empty container', function() {
+            setupContainers(false, true);
+            dragThirdContainer(2, 45);
+            expect($('.cms-draggable-3').parent().parent()).toHaveClass('cms-draggable-1');
+        });
+
+        [false, true].forEach(allowRoot => {
+            it(`${allowRoot ? 'allows' : 'rejects'} moving the last child to the placeholder root`, function() {
+                setupContainers(false, false);
+                const parent = $('.cms-draggable-1');
+                const children = parent.children('.cms-draggables').removeClass('cms-hidden');
+                const item = $('.cms-draggable-3').appendTo(children);
+
+                parent.data('cms').plugin_restriction = ['ItemPlugin'];
+                item.data('cms', { plugin_type: 'ItemPlugin', plugin_restriction: ['TextPlugin'] });
+                if (allowRoot) {
+                    $('.cms-placeholder-8949').data('cms').plugin_restriction.push('ItemPlugin');
+                }
+
+                const header = item.children('.cms-dragitem');
+                const start = header.offset();
+
+                header.trigger(new $.Event('mousedown', { which: 1, pageX: start.left + 80, pageY: start.top + 20 }));
+                // Start within the permitted parent, then outdent and release
+                // immediately, without another mousemove to recheck restrictions.
+                $(document).trigger(new $.Event('mousemove', {
+                    which: 1, pageX: start.left + 80, pageY: start.top + 22
+                }));
+                $(document).trigger(new $.Event('mousemove', {
+                    which: 1, pageX: start.left + 40, pageY: start.top + 23
+                }));
+                $(document).trigger(new $.Event('mouseup'));
+
+                expect(item.parent()[0]).toBe(allowRoot ? $('#container-plugins')[0] : children[0]);
+            });
+        });
+    });
+
     describe('._drag()', function() {
         var board;
         var options;
@@ -2277,6 +2397,133 @@ describe('CMS.StructureBoard', function() {
                 expect(board._loadedContent).toBe(true);
                 done();
             });
+        });
+
+        it('does not run the scripts jQuery already executed a second time', done => {
+            response = `
+                <html>
+                    <head>
+                        <title>i am a new title</title>
+                    </head>
+                    <body>
+                        <p class="new-content">New body content yay</p>
+                        <script class="new-content">window.__classicRuns = (window.__classicRuns || 0) + 1;</script>
+                        <script class="new-content" type="text/javascript">window.__typedRuns = 1;</script>
+                        <script class="new-content" type="module">window.__moduleRuns = 1;</script>
+                    </body>
+                </html>
+            `;
+            CMS._instances = [];
+            CMS._plugins = [];
+            spyOn(board, '_processNewScripts');
+
+            board._loadContent().then(() => {
+                const [scripts] = board._processNewScripts.calls.mostRecent().args;
+
+                // Karma also injects a module script into the test document.
+                const inserted = scripts.filter(script => script.classList.contains('new-content'));
+
+                expect(inserted.map(script => script.type)).toEqual(['module']);
+                // ... while jQuery did run them once on insertion
+                expect(window.__classicRuns).toEqual(1);
+                expect(window.__typedRuns).toEqual(1);
+
+                $('.new-content').remove();
+                delete window.__classicRuns;
+                delete window.__typedRuns;
+                done();
+            });
+        });
+    });
+
+    describe('_isClassicScript', () => {
+        const script = type => {
+            const el = document.createElement('script');
+
+            if (type !== undefined) {
+                el.setAttribute('type', type);
+            }
+            return el;
+        };
+
+        it('recognizes the scripts jQuery executes on insertion', () => {
+            expect(StructureBoard._isClassicScript(script())).toBe(true);
+            expect(StructureBoard._isClassicScript(script('text/javascript'))).toBe(true);
+            expect(StructureBoard._isClassicScript(script('application/ecmascript'))).toBe(true);
+        });
+
+        it('rejects everything else', () => {
+            expect(StructureBoard._isClassicScript(script('module'))).toBe(false);
+            expect(StructureBoard._isClassicScript(script('importmap'))).toBe(false);
+            expect(StructureBoard._isClassicScript(script('text/cms-template'))).toBe(false);
+        });
+    });
+
+    describe('_holdBackCrossOriginScripts', () => {
+        it('holds back cross-origin classic scripts only', () => {
+            const markup = $(`
+                <script class="top" src="https://cdn.example.com/top.js"></script>
+                <div>
+                    <script class="typed" type="text/javascript" src="https://cdn.example.com/typed.js"></script>
+                    <script class="module" type="module" src="https://cdn.example.com/module.js"></script>
+                    <script class="local" src="/static/local.js"></script>
+                    <script class="inline">window.__neverInserted = true;</script>
+                </div>
+            `);
+            const heldBack = StructureBoard._holdBackCrossOriginScripts(markup, $('<title>none</title>'));
+            const type = cls => markup.find(`.${cls}`).addBack(`.${cls}`).attr('type');
+
+            expect([...heldBack.values()]).toEqual([null, 'text/javascript']);
+            expect(type('top')).toEqual('text/cms-held-back');
+            expect(type('typed')).toEqual('text/cms-held-back');
+            expect(type('module')).toEqual('module');
+            expect(type('local')).not.toBeDefined();
+            expect(type('inline')).not.toBeDefined();
+        });
+    });
+
+    describe('_hideBoard', () => {
+        let board;
+        const initialUrl = window.location.href;
+
+        beforeEach(() => {
+            board = new StructureBoard();
+            board.ui.container = $('<div></div>');
+            CMS.config = {
+                settings: {
+                    mode: 'structure',
+                    edit: '/admin/cms/placeholder/object/1/edit/2/',
+                    structure: '/admin/cms/placeholder/object/1/structure/2/'
+                }
+            };
+        });
+        afterEach(() => {
+            history.replaceState({}, '', initialUrl);
+        });
+
+        it('restores the edit url when the address bar shows the structure url', () => {
+            history.replaceState({}, '', CMS.config.settings.structure);
+            board._hideBoard();
+            expect(window.location.pathname).toEqual(CMS.config.settings.edit);
+        });
+
+        it('restores the edit url regardless of the query string', () => {
+            history.replaceState({}, '', CMS.config.settings.structure + '?language=en');
+            board._hideBoard();
+            expect(window.location.pathname).toEqual(CMS.config.settings.edit);
+        });
+
+        it('leaves any other url untouched', () => {
+            history.replaceState({}, '', '/some/page/?toolbar_on');
+            board._hideBoard();
+            expect(window.location.pathname + window.location.search).toEqual('/some/page/?toolbar_on');
+        });
+
+        it('leaves the url untouched if the endpoints are not configured', () => {
+            CMS.config.settings = { mode: 'structure' };
+            history.replaceState({}, '', '/admin/cms/placeholder/object/1/structure/2/');
+            board._hideBoard();
+            expect(window.location.pathname).toEqual('/admin/cms/placeholder/object/1/structure/2/');
         });
     });
 

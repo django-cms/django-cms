@@ -21,6 +21,7 @@ from cms.signals.log_entries import (
     log_placeholder_operations,
 )
 from cms.signals.permissions import (
+    post_save_pagepermission,
     post_save_user,
     post_save_user_group,
     pre_delete_globalpagepermission,
@@ -113,6 +114,9 @@ if get_cms_setting("PERMISSION"):
 
     signals.pre_save.connect(
         pre_save_pagepermission, sender=PagePermission, dispatch_uid="cms_pre_save_pagepermission"
+    )
+    signals.post_save.connect(
+        post_save_pagepermission, sender=PagePermission, dispatch_uid="cms_post_save_pagepermission"
     )
     signals.pre_delete.connect(
         pre_delete_pagepermission, sender=PagePermission, dispatch_uid="cms_pre_delete_pagepermission"

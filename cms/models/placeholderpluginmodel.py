@@ -23,6 +23,15 @@ class PlaceholderReference(CMSPlugin):
         placeholder.source = self
         return placeholder
 
+    def has_placeholder_change_permission(self, user):
+        """The reference's own placeholder holds the plugins copied by "Copy all".
+        It is part of a clipboard, so access to it follows access to the
+        placeholder holding the reference plugin (the owner's clipboard) and
+        not the model permission, which is shared by all editors."""
+        if self.placeholder_id is None:
+            return user.is_superuser
+        return self.placeholder.has_change_permission(user)
+
     class Meta:
         app_label = 'cms'
 

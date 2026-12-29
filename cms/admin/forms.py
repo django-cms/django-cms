@@ -1,3 +1,5 @@
+from copy import copy
+
 from django import forms
 from django.apps import apps
 from django.contrib.auth import get_permission_codename, get_user_model
@@ -5,6 +7,7 @@ from django.contrib.auth.models import Permission
 from django.contrib.contenttypes.models import ContentType
 from django.contrib.sites.models import Site
 from django.core.exceptions import ObjectDoesNotExist, ValidationError
+from django.db.models import Q
 from django.forms.utils import ErrorList
 from django.forms.widgets import HiddenInput
 from django.utils import timezone
@@ -59,8 +62,10 @@ from cms.utils.page_permissions import (
     user_can_view_page,
 )
 from cms.utils.permissions import (
+    get_assignable_groups,
     get_current_user,
     get_grantable_global_permissions,
+    get_grantable_page_permissions,
     get_model_permission_codename,
     get_subordinate_groups,
     get_subordinate_users,
@@ -367,12 +372,13 @@ class AddPageForm(BasePageContentForm):
         The visible ``source`` select offers the page types of the current site,
         which anyone allowed to add a page may build on unless view restrictions
         apply. Forms whose ``source`` is a hidden, client-controlled field set
-        ``source_requires_change_permission``: ``Page.copy()`` reads the source's
-        *admin* content (with versioning: its latest draft), so they require what
-        the admin requires to show it -- change permission on the source, resolved
-        against the source's own site. This keeps cross-site copies possible for
-        users authorized on both sites while rejecting sources they could not open
-        in the admin.
+        ``source_requires_change_permission``: duplicating is an editing action,
+        offered only to users who can change the source page, and a crafted
+        request may name any page, including one on another site. These forms
+        therefore re-check the permission the UI action requires -- change
+        permission on the source, resolved against the source's own site rather
+        than the destination site checked by ``add_view``. This keeps cross-site
+        copies possible for users authorized on both sites.
         """
         if self.source_requires_change_permission:
             return user_can_change_page(self._user, source, site=source.site)
@@ -1201,14 +1207,45 @@ class ChangeListForm(forms.Form):
 class BasePermissionAdminForm(forms.ModelForm):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
+        # Excluded flags must not inherit permissive model defaults on new
+        # grants. Existing grants must retain them: excluding a field is not
+        # authorization to revoke it.
+        if not self.instance._state.adding:
+            return
         permission_fields = self._meta.model.get_all_permissions()
 
         for field in permission_fields:
-            if field not in self.base_fields:
+            if field not in self.fields:
                 setattr(self.instance, field, False)
 
 
-class PagePermissionInlineAdminForm(BasePermissionAdminForm):
+class BasePagePermissionInlineAdminForm(BasePermissionAdminForm):
+    _page = None
+    _current_user = None
+
+    def clean(self):
+        cleaned_data = super().clean()
+        # The inline binds both values per request. Standalone forms have no
+        # admin actor, and must not inherit one left in the current-user context.
+        user = self._current_user
+        page = self._page
+        grant_on = cleaned_data.get('grant_on')
+        if user is None or page is None or grant_on is None:
+            return cleaned_data
+        grantable = get_grantable_page_permissions(user, page, grant_on)
+        held = {
+            flag for flag in PagePermission.get_all_permissions()
+            if (cleaned_data.get(flag) if flag in self.fields else getattr(self.instance, flag))
+        }
+        if 'can_change_permissions' not in grantable or not held <= grantable:
+            self.add_error('grant_on', forms.ValidationError(
+                _("You cannot grant or manage these permissions throughout the selected scope."),
+                code='permission_scope_not_allowed',
+            ))
+        return cleaned_data
+
+
+class PagePermissionInlineAdminForm(BasePagePermissionInlineAdminForm):
     """
     Page permission inline admin form used in inline admin. Required, because
     user and group queryset must be changed. User can see only users on the same
@@ -1227,7 +1264,7 @@ class PagePermissionInlineAdminForm(BasePermissionAdminForm):
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
-        user = get_current_user()  # current user from threadlocals
+        user = self._current_user or get_current_user()
 
         site_id = getattr(self._page, "site_id", None)
         site = Site.objects._get_site_by_id(site_id) if site_id else None
@@ -1266,14 +1303,18 @@ class PagePermissionInlineAdminForm(BasePermissionAdminForm):
                 # We can't set a queryset on a raw id lookup, but we can use
                 # the fact that it respects the limit_choices_to parameter.
                 if limit_choices:
+                    # The relation belongs to the model field and is otherwise
+                    # shared by other forms and requests (including view restrictions).
+                    self.fields["user"].widget.rel = copy(self.fields["user"].widget.rel)
                     self.fields["user"].widget.rel.limit_choices_to = dict(
                         id__in=list(sub_users.values_list("pk", flat=True))
                     )
         else:
             self.fields["user"].widget = UserSelectAdminWidget()
-            self.fields["user"].queryset = sub_users
             self.fields["user"].widget.user = user  # assign current user
 
+        # Set this after replacing the widget so its choices are populated too.
+        self.fields["user"].queryset = sub_users
         self.fields["group"].queryset = get_subordinate_groups(user, site)
 
     class Meta:
@@ -1292,7 +1333,7 @@ class PagePermissionInlineAdminForm(BasePermissionAdminForm):
         model = PagePermission
 
 
-class ViewRestrictionInlineAdminForm(BasePermissionAdminForm):
+class ViewRestrictionInlineAdminForm(BasePagePermissionInlineAdminForm):
     page = forms.ModelChoiceField(
         queryset=Page.objects.all(),
         label=_("user"),
@@ -1349,27 +1390,6 @@ class GlobalPagePermissionAdminForm(BasePermissionAdminForm):
             "sites",
         ]
         model = GlobalPagePermission
-
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
-
-        if not self.instance.pk:
-            return
-
-        # ``GlobalPagePermissionAdmin.get_form`` excludes the flags the manager
-        # may not grant, and ``BasePermissionAdminForm`` then blanks every
-        # excluded flag on the instance. That is right for a new row -- several
-        # ``can_*`` flags default to ``True`` on the model -- but on an existing
-        # one it would silently *revoke* rights the manager is equally
-        # unauthorized to touch, so restore the stored values here.
-        stored = (
-            self._meta.model._base_manager.filter(pk=self.instance.pk)
-            .values(*self._meta.model.get_all_permissions())
-            .first()
-        )
-        for field, value in (stored or {}).items():
-            if field not in self.fields:
-                setattr(self.instance, field, value)
 
     def clean(self):
         cleaned_data = super().clean()
@@ -1574,6 +1594,7 @@ class PageUserAddForm(forms.ModelForm):
 
 class PageUserChangeForm(UserChangeForm):
     _current_user = None
+    _current_site = None
 
     class Meta:
         fields = "__all__"
@@ -1593,12 +1614,49 @@ class PageUserChangeForm(UserChangeForm):
             self.fields["groups"].queryset = self.get_available_groups()
 
     def get_available_permissions(self):
-        permissions = self._current_user.get_all_permissions()
-        permission_codes = (perm.rpartition(".")[-1] for perm in permissions)
-        return Permission.objects.filter(codename__in=permission_codes)
+        """Permissions the current manager holds and may therefore hand out.
+
+        Codenames are only unique per content type: two apps with a model of
+        the same name both own e.g. ``change_report``. The app label has to be
+        part of the comparison, or holding one of them would let the manager
+        grant the other (CWE-269).
+        """
+        held = self._current_user.get_all_permissions()
+        codenames = {perm.partition(".")[2] for perm in held}
+        candidates = Permission.objects.filter(codename__in=codenames).values_list(
+            "pk", "content_type__app_label", "codename"
+        )
+        pks = [pk for pk, app_label, codename in candidates if f"{app_label}.{codename}" in held]
+        return Permission.objects.filter(pk__in=pks)
 
     def get_available_groups(self):
-        return self._current_user.groups.all()
+        # Without the groups holding permissions beyond the manager's reach:
+        # being a member does not give the authority to hand those on.
+        site = self._current_site or Site.objects.get_current()
+        return get_assignable_groups(self._current_user, site)
+
+    def _keep_unassignable(self, field_name):
+        """Add back what the user already has but the manager may not assign.
+
+        The choices of ``user_permissions`` and ``groups`` are limited to what
+        the manager holds. Anything else the edited user has cannot be
+        submitted, and would be removed on save without this. A manager can
+        neither grant nor revoke what they do not hold themselves.
+        """
+        selected = self.cleaned_data[field_name]
+        if self._current_user.is_superuser or not self.instance.pk:
+            return selected
+        field = self.fields[field_name]
+        unassignable = getattr(self.instance, field_name).exclude(pk__in=field.queryset.values("pk"))
+        return field.queryset.model._default_manager.filter(
+            Q(pk__in=[obj.pk for obj in selected]) | Q(pk__in=unassignable.values("pk"))
+        )
+
+    def clean_user_permissions(self):
+        return self._keep_unassignable("user_permissions")
+
+    def clean_groups(self):
+        return self._keep_unassignable("groups")
 
 
 class PageUserGroupForm(GenericCmsPermissionForm):

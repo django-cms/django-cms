@@ -650,6 +650,88 @@ class PermissionFormTestCase(CMSTestCase):
         self.assertIn("change_pagepermission", granted)
 
 
+class PageUserChangeFormSecurityTestCase(CMSTestCase):
+    """A page-user manager may only hand out what they hold themselves."""
+
+    def setUp(self):
+        from django.contrib.auth.models import Group, Permission
+        from django.contrib.contenttypes.models import ContentType
+
+        # Two apps with a model of the same name both own ``change_report``.
+        self.held = Permission.objects.create(
+            codename="change_report",
+            name="Can change report",
+            content_type=ContentType.objects.create(app_label="appa", model="report"),
+        )
+        self.not_held = Permission.objects.create(
+            codename="change_report",
+            name="Can change report",
+            content_type=ContentType.objects.create(app_label="appb", model="report"),
+        )
+        self.manager = self._create_user("manager", is_staff=True, permissions=["change_page"])
+        self.manager.user_permissions.add(self.held)
+        self.manager_group = Group.objects.create(name="manager group")
+        self.other_group = Group.objects.create(name="other group")
+        self.manager.groups.add(self.manager_group)
+        self.manager = get_user_model().objects.get(pk=self.manager.pk)  # Drop the permission cache
+        self.page_user = self.get_staff_page_user()
+
+    def _get_form(self, user, **extra):
+        from django.forms.models import model_to_dict
+
+        from cms.admin.forms import PageUserChangeForm
+
+        form_cls = type("TestPageUserChangeForm", (PageUserChangeForm,), {"_current_user": user})
+        data = {
+            key: value
+            for key, value in model_to_dict(self.page_user).items()
+            if value is not None and key not in ("user_permissions", "groups")
+        }
+        data.update(user_permissions=[], groups=[])
+        data.update(extra)
+        return form_cls(data=data, files=None, instance=self.page_user)
+
+    def test_permission_choices_respect_app_label(self):
+        self.assertTrue(self.manager.has_perm("appa.change_report"))
+        self.assertFalse(self.manager.has_perm("appb.change_report"))
+
+        choices = self._get_form(self.manager).fields["user_permissions"].queryset
+        self.assertIn(self.held, choices)
+        self.assertNotIn(self.not_held, choices)
+
+    def test_manager_cannot_grant_same_codename_of_other_app(self):
+        form = self._get_form(self.manager, user_permissions=[self.held.pk, self.not_held.pk])
+        self.assertFalse(form.is_valid())
+        self.assertIn("user_permissions", form.errors)
+
+        form = self._get_form(self.manager, user_permissions=[self.held.pk])
+        self.assertTrue(form.is_valid(), form.errors)
+        form.save()
+        self.assertEqual(list(self.page_user.user_permissions.all()), [self.held])
+
+    def test_manager_keeps_permissions_and_groups_they_cannot_assign(self):
+        self.page_user.user_permissions.add(self.held, self.not_held)
+        self.page_user.groups.add(self.manager_group, self.other_group)
+
+        # The manager deselects everything they are offered.
+        form = self._get_form(self.manager)
+        self.assertTrue(form.is_valid(), form.errors)
+        form.save()
+
+        self.assertEqual(list(self.page_user.user_permissions.all()), [self.not_held])
+        self.assertEqual(list(self.page_user.groups.all()), [self.other_group])
+
+    def test_superuser_can_grant_and_revoke_anything(self):
+        self.page_user.groups.add(self.other_group)
+
+        form = self._get_form(self.get_superuser(), user_permissions=[self.not_held.pk])
+        self.assertTrue(form.is_valid(), form.errors)
+        form.save()
+
+        self.assertEqual(list(self.page_user.user_permissions.all()), [self.not_held])
+        self.assertEqual(list(self.page_user.groups.all()), [])
+
+
 class DuplicatePageFormSecurityTestCase(CMSTestCase):
     def _build_form(self, user, source):
         request = self.get_request("/en/")

@@ -249,6 +249,15 @@ logged-in users (menu visibility), require login to view at all
 (login-required), and be further restricted to one group (view
 restriction).
 
+**Staff access to content versions.** Active staff users who can view
+a page may also preview all its content versions, including draft,
+unpublished, and archived versions, and inspect their structure. This
+does not require change permission. For unrestricted pages, this
+includes staff users with no CMS editing permissions. Publishing
+controls which version appears on the public site; it does not make
+other versions confidential from staff who can view the page. Editing
+content remains subject to change permissions.
+
 **These are front-end controls only.** View restrictions,
 login-required, and menu visibility all govern who can *see a
 published page on the public site*. They do **not** hide a page inside
@@ -260,6 +269,17 @@ and URLs of restricted, login-required, and draft pages, even ones
 they cannot view on the front end or edit. Per-page edit permissions
 gate the *actions* offered on each node (edit, move, delete), not
 whether the node is listed.
+
+The same holds for a page's content in the admin. A staff user who may
+view a page can open it in preview mode and on the structure board,
+and can copy and paste it into a part of the tree they may edit. All of
+these show the page's *current admin content*: with
+``djangocms-versioning`` installed, that is the latest draft, not only
+the published version. Edit permissions decide who may *change* a
+draft; they do not keep it hidden from staff users who may view the
+page. To keep work in progress away from some staff users, restrict
+their view access to the page — or, for content that must stay
+confidential, keep it on a separate site or outside the CMS.
 
 In other words, a page title or path is not a secret from your staff
 editors. If a page's *existence* must be hidden from some staff users,
@@ -342,18 +362,46 @@ the page tree the manager controls.
 The size of that set depends on where the manager's own authority comes
 from. A manager whose ``can_change_permissions`` right is granted by a
 :class:`~cms.models.permissionmodels.PagePermission` on part of the tree
-has only the users at or below that point. A manager granted the right
+has only the users at or below that point. A user or group that also
+holds permissions beyond it — a global permission, or a page permission
+higher up, in another branch of the tree or on another site — is not
+subordinate, whether the permission is held directly or through a
+group. A page permission counts with its full scope: one attached to a
+page the manager controls but reaching to descendants the manager does
+not is beyond it as well. A manager granted the right
 by a :class:`~cms.models.permissionmodels.GlobalPagePermission` sits at
-the top of the hierarchy, and every non-superuser account on the site is
+the top of the hierarchy, and every non-superuser account is
 subordinate to them — not merely the ones they created. Grant global
 permissions with that in mind.
+
+In a multi-site project, the top of the hierarchy reaches only as far as
+the global permission does. A global permission with no sites selected
+covers every site and every non-superuser account. One restricted to
+particular sites covers the accounts and groups whose page and global
+permissions all lie within those sites. An account that also holds
+permissions on another site — or a global permission with no sites
+selected — is not subordinate, because managing it would hand the
+manager rights on a site they do not manage. Such an account has to be
+managed by someone whose authority covers all of its sites, or by a
+superuser. Accounts holding no page or global permissions belong to no
+site and are subordinate to every such manager. A permission entry with
+every right switched off grants nothing and counts as none.
+
+The page permissions of a page list the grants to subordinate users and
+groups only, as only those can be chosen there. A grant to any other
+account stays in place, but is not shown to the manager and cannot be
+changed or removed by them.
 
 Within the subordinate set, the manager can do almost everything a
 superuser could do to those accounts:
 
 * create new staff users (new page-users are made staff automatically);
 * grant and revoke any permission or group the manager *themselves*
-  holds — they cannot hand out rights they do not have;
+  holds — they cannot hand out rights they do not have. A group holding
+  page or global permissions beyond the manager's reach (on another
+  site, or outside the pages the manager controls) cannot be assigned
+  either: being a member of it does not give the authority to pass its
+  rights on;
 * edit account status fields, including ``is_staff`` (admin-login
   capability) and ``is_active`` (whether the account may log in at
   all).
@@ -394,6 +442,33 @@ This is intentional delegation, not a gap: the whole point of a
 page-user manager is to off-load routine account administration from
 the superuser. Hand the role only to people you would trust with the
 accounts it covers.
+
+Delegating per-page permissions
+==============================
+
+With ``CMS_PERMISSION=True``, a manager with ``can_change_permissions``
+can manage subordinate permission grants through a page's advanced settings.
+The inline offers only the permission flags the manager can grant on that page.
+Existing grants containing flags they cannot grant are omitted from the editable
+inlines, including view restrictions that also carry such editing rights.
+Those grants cannot be changed or deleted by submitting their IDs manually.
+This also prevents transferring protected rights to another user or group, or
+changing their scope through ``grant_on``. A manager authorized to grant all
+the row's rights, or a superuser, must make those changes.
+
+The manager must hold both permission-management authority and the editing
+rights being granted throughout the selected scope (page, children, or
+descendants). Rights on the parent alone do not authorize grants for its
+descendants. This applies to new grants and scope changes, and existing grants
+outside the manager's authority cannot be edited or deleted. Scope checks also
+cover future pages, even when the selected subtree is currently empty.
+User, group, and global grants can jointly provide the required authority.
+View restrictions require permission-management authority over their scope;
+any editing rights stored on the same grant are checked as well.
+
+Recipient user IDs are validated against the manager's subordinate users,
+including when the admin uses a raw-ID widget.
+
 
 Delegating global page permissions
 ==================================
