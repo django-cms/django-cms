@@ -1,6 +1,6 @@
 import warnings
 from importlib import import_module
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from django.conf import settings
 from django.template.context import Context
@@ -13,6 +13,7 @@ from cms.test_utils.testcases import CMSTestCase
 from cms.utils import get_language_from_request, i18n
 from cms.utils.compat.warnings import RemovedInDjangoCMS60Warning
 from cms.views import details
+from menus.utils import DefaultLanguageChanger
 
 
 @override_settings(
@@ -699,3 +700,59 @@ class TestLanguagesWithoutSiteID(CMSTestCase):
 
         result = i18n.get_languages(site_id=1)
         self.assertEqual(result, [{'code': 'es', 'name': 'es'}])
+
+
+@override_settings(
+    LANGUAGE_CODE="en",
+    LANGUAGES=(("en", "English"), ("en-gb", "British English"), ("de", "German")),
+    CMS_LANGUAGES={
+        1: [
+            {"code": "en", "name": "English", "public": True},
+            {"code": "de", "name": "German", "public": True},
+        ],
+    },
+)
+class TestForceLanguage(CMSTestCase):
+    def test_restores_language(self):
+        with translation.override("en"):
+            with i18n.force_language("de"):
+                self.assertEqual(translation.get_language(), "de")
+            self.assertEqual(translation.get_language(), "en")
+
+    def test_restores_language_after_exception(self):
+        with translation.override("en"):
+            with self.assertRaises(ValueError):
+                with i18n.force_language("de"):
+                    raise ValueError
+            self.assertEqual(translation.get_language(), "en")
+
+    def test_restores_language_not_configured_for_site(self):
+        """The active language is restored as is, not replaced by the site's best match."""
+        with translation.override("en-gb"):
+            with i18n.force_language("de"):
+                self.assertEqual(translation.get_language(), "de")
+            self.assertEqual(translation.get_language(), "en-gb")
+
+    def test_restores_deactivated_translations(self):
+        with translation.override(None):
+            with i18n.force_language("de"):
+                self.assertEqual(translation.get_language(), "de")
+            self.assertIsNone(translation.get_language())
+
+    def test_language_changer_keeps_language_not_configured_for_site(self):
+        page = api.create_page("page", "nav_playground.html", "en")
+        with translation.override("en-gb"):
+            request = self.get_request(page.get_absolute_url("en"), language="en-gb")
+            DefaultLanguageChanger(request)("de")
+            self.assertEqual(translation.get_language(), "en-gb")
+
+    def test_language_changer_keeps_language_if_object_url_fails(self):
+        obj = Mock()
+        # The first call (with a language argument) is rejected, the second one fails
+        obj.get_absolute_url.side_effect = [TypeError, ValueError]
+        request = self.get_request("/en/")
+        request.toolbar = Mock(obj=obj, edit_mode_active=False, preview_mode_active=False)
+        with translation.override("en"):
+            with self.assertRaises(ValueError):
+                DefaultLanguageChanger(request)("de")
+            self.assertEqual(translation.get_language(), "en")
