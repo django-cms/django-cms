@@ -68,6 +68,17 @@ class PythonAPITests(CMSTestCase):
             Text.objects.filter(language="de").values_list("body", flat=True), ["Body", "Right column"]
         )
 
+    def test_copy_plugins_to_language_uses_target_placeholders(self):
+        page = create_page(**self._get_default_create_page_arguments())
+        create_page_content("de", "Test", page, template="nav_playground.html")
+        add_plugin(page.get_placeholders("en").get(slot="body"), TextPlugin, "en", body="Body")
+
+        self.assertEqual(copy_plugins_to_language(page, "en", "de"), 1)
+
+        de_body = page.get_placeholders("de").get(slot="body")
+        self.assertEqual([plugin.language for plugin in de_body.get_plugins()], ["de"])
+        self.assertEqual(copy_plugins_to_language(page, "en", "de"), 0)
+
     def test_invalid_apphook_type(self):
         self.assertRaises(TypeError, create_page, apphook=1, **self._get_default_create_page_arguments())
 
