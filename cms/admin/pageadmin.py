@@ -636,7 +636,8 @@ class PageAdmin(PageDeleteMessageMixin, admin.ModelAdmin):
         site = get_site(request)
         PermissionRow = namedtuple("Permission", ["is_global", "can_change", "permission"])
 
-        global_permissions = GlobalPagePermission.objects.filter(sites__in=[site.pk])
+        # A global permission without sites applies to all sites
+        global_permissions = GlobalPagePermission.objects.filter(Q(sites=site) | Q(sites__isnull=True))
         can_change_global_permissions = permissions.user_can_change_global_permissions(user, site)
 
         for permission in global_permissions.iterator():
