@@ -631,10 +631,14 @@ class PageAdmin(PageDeleteMessageMixin, admin.ModelAdmin):
         if not self.has_view_permission(request, obj=page):
             raise PermissionDenied("No permission for page permissions view")
 
-        site = get_site_from_request(request)
+        # The permissions shown are those that apply to the page, hence the page's
+        # own site counts - not the site of the request, which the user may have
+        # no rights on.
+        site = page.site
         PermissionRow = namedtuple("Permission", ["is_global", "can_change", "permission"])
 
-        global_permissions = GlobalPagePermission.objects.filter(sites__in=[site.pk])
+        # A global permission without sites applies to all sites
+        global_permissions = GlobalPagePermission.objects.filter(Q(sites=site) | Q(sites__isnull=True))
         can_change_global_permissions = permissions.user_can_change_global_permissions(user, site)
 
         for permission in global_permissions.iterator():
