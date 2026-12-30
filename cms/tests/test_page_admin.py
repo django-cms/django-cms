@@ -41,6 +41,7 @@ from cms.toolbar.utils import get_object_edit_url
 from cms.utils.compat import DJANGO_4_2, DJANGO_5_1
 from cms.utils.compat.dj import installed_apps
 from cms.utils.conf import get_cms_setting
+from cms.utils.i18n import get_language_list
 from cms.utils.page import get_page_from_request
 from cms.utils.urlutils import admin_reverse
 
@@ -3968,6 +3969,42 @@ class PermissionsOnPageTest(PermissionsTestCase):
                 row for row in rows if (not row.is_global and row.permission.pk == other_permission.pk)
             )
             self.assertFalse(permission_row.can_change)
+
+    def test_get_permissions_lists_global_permissions_of_the_pages_site(self):
+        """The summary lists the global permissions applying to the page's
+        site, including those valid for all sites."""
+        current_site = Site.objects.get_current()
+        other_site = Site.objects.create(domain="other.example.com", name="other")
+        language = get_language_list(other_site.pk)[0]
+        page = create_page("other site page", "nav_playground.html", language, site=other_site)
+        endpoint = self.get_admin_url(Page, "get_permissions", page.pk)
+
+        staff_user = self.get_staff_user_with_no_permissions()
+        self.add_permission(staff_user, "change_page")
+        self.add_page_permission(staff_user, page, can_change=True)
+
+        def global_permission(username, *sites):
+            user = self._create_user(username, is_staff=True, is_superuser=False)
+            permission = GlobalPagePermission.objects.create(user=user, can_change=True)
+            permission.sites.set(sites)
+            return permission.pk
+
+        global_permission("current-site-manager", current_site)
+        other_site_only = global_permission("other-site-manager", other_site)
+        both_sites = global_permission("both-sites-manager", current_site, other_site)
+        all_sites = global_permission("all-sites-manager")
+
+        with self.login_user_context(staff_user):
+            # The page is only reachable while its site is selected in the admin
+            session = self.client.session
+            session["cms_admin_site"] = other_site.pk
+            session.save()
+
+            response = self.client.get(endpoint)
+            self.assertEqual(response.status_code, 200)
+            listed = sorted(row.permission.pk for row in response.context["rows"] if row.is_global)
+            self.assertEqual(listed, sorted([other_site_only, both_sites, all_sites]))
+            self.assertNotContains(response, "current-site-manager")
 
     def test_pages_not_in_admin_index(self):
         """
