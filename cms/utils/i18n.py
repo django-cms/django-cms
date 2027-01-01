@@ -27,11 +27,21 @@ def _ensure_site_id(site_id, name):
 
 @contextmanager
 def force_language(new_lang):
-    old_lang = get_current_language()
-    if old_lang != new_lang:
-        translation.activate(new_lang)
-    yield
-    translation.activate(old_lang)
+    """
+    Activates ``new_lang`` inside the ``with`` block and restores the previously active
+    language on exit, even if the block raises an exception.
+    """
+    # Not get_current_language(): it returns the site's best match for the active language,
+    # which is not necessarily the language to restore.
+    old_lang = translation.get_language()
+    translation.activate(new_lang)
+    try:
+        yield
+    finally:
+        if old_lang is None:
+            translation.deactivate_all()
+        else:
+            translation.activate(old_lang)
 
 
 def get_languages(site_id=None):
