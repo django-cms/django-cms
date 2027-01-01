@@ -7,6 +7,7 @@ from django.contrib.auth.models import Permission
 from django.contrib.contenttypes.models import ContentType
 from django.contrib.sites.models import Site
 from django.core.exceptions import ObjectDoesNotExist, ValidationError
+from django.db.models import Q
 from django.forms.utils import ErrorList
 from django.forms.widgets import HiddenInput
 from django.utils import timezone
@@ -61,6 +62,7 @@ from cms.utils.page_permissions import (
     user_can_view_page,
 )
 from cms.utils.permissions import (
+    get_assignable_groups,
     get_current_user,
     get_grantable_global_permissions,
     get_grantable_page_permissions,
@@ -125,19 +127,21 @@ def get_main_language_page_content_template(new_page):
 # Permission actions managed by the CMS permission forms (Django's defaults).
 CMS_PERMISSION_ACTIONS = ("add", "change", "delete")
 
-# Maps each ``can_<action>_<name>`` permission group to the model whose
-# permission governs it. Used to render, read and authorize the checkboxes.
+# Maps each ``can_<action>_<name>`` permission group to the model(s) whose
+# permission governs it. Used to render, read, authorize and save the
+# checkboxes. ``PageUserGroup`` shares the ``pageuser`` field with ``PageUser``
+# but has its own content type: the checkbox stands for both permissions, so
+# both are (un)assigned together and both are required to manage it.
 CMS_PERMISSION_MODELS = (
     (Page, "page"),
     (PageUser, "pageuser"),
+    (PageUserGroup, "pageuser"),
     (PagePermission, "pagepermission"),
 )
 
 
 def save_permissions(data, obj):
-    # ``PageUserGroup`` shares the ``pageuser`` field with ``PageUser`` but has
-    # its own content type, so the permission must be (un)assigned on both.
-    models = (*CMS_PERMISSION_MODELS, (PageUserGroup, "pageuser"))
+    models = CMS_PERMISSION_MODELS
 
     if not obj.pk:
         # save obj, otherwise we can't assign permissions to him
@@ -1523,6 +1527,10 @@ class GenericCmsPermissionForm(forms.ModelForm):
         Dropping the unauthorized entries here means they are neither granted
         nor revoked, so any existing value the manager may not touch is left
         untouched as well.
+
+        A field shared by several models (``can_*_pageuser`` covers both
+        ``PageUser`` and ``PageUserGroup``) is dropped unless the manager holds
+        the permission on each of them, since saving it writes all of them.
         """
         user = self._current_user
         for model, name in CMS_PERMISSION_MODELS:
@@ -1544,7 +1552,10 @@ class GenericCmsPermissionForm(forms.ModelForm):
             permissions = permission_accessor.filter(content_type=content_type).values_list("codename", flat=True)
             for key in CMS_PERMISSION_ACTIONS:
                 codename = get_permission_codename(key, model._meta)
-                initials[f"can_{key}_{name}"] = codename in permissions
+                field = f"can_{key}_{name}"
+                # A field shared by several models is only set if the
+                # permission is held on each of them.
+                initials[field] = initials.get(field, True) and codename in permissions
         return initials
 
     def save(self, commit=True):
@@ -1589,6 +1600,7 @@ class PageUserAddForm(forms.ModelForm):
 
 class PageUserChangeForm(UserChangeForm):
     _current_user = None
+    _current_site = None
 
     class Meta:
         fields = "__all__"
@@ -1608,12 +1620,49 @@ class PageUserChangeForm(UserChangeForm):
             self.fields["groups"].queryset = self.get_available_groups()
 
     def get_available_permissions(self):
-        permissions = self._current_user.get_all_permissions()
-        permission_codes = (perm.rpartition(".")[-1] for perm in permissions)
-        return Permission.objects.filter(codename__in=permission_codes)
+        """Permissions the current manager holds and may therefore hand out.
+
+        Codenames are only unique per content type: two apps with a model of
+        the same name both own e.g. ``change_report``. The app label has to be
+        part of the comparison, or holding one of them would let the manager
+        grant the other (CWE-269).
+        """
+        held = self._current_user.get_all_permissions()
+        codenames = {perm.partition(".")[2] for perm in held}
+        candidates = Permission.objects.filter(codename__in=codenames).values_list(
+            "pk", "content_type__app_label", "codename"
+        )
+        pks = [pk for pk, app_label, codename in candidates if f"{app_label}.{codename}" in held]
+        return Permission.objects.filter(pk__in=pks)
 
     def get_available_groups(self):
-        return self._current_user.groups.all()
+        # Without the groups holding permissions beyond the manager's reach:
+        # being a member does not give the authority to hand those on.
+        site = self._current_site or Site.objects.get_current()
+        return get_assignable_groups(self._current_user, site)
+
+    def _keep_unassignable(self, field_name):
+        """Add back what the user already has but the manager may not assign.
+
+        The choices of ``user_permissions`` and ``groups`` are limited to what
+        the manager holds. Anything else the edited user has cannot be
+        submitted, and would be removed on save without this. A manager can
+        neither grant nor revoke what they do not hold themselves.
+        """
+        selected = self.cleaned_data[field_name]
+        if self._current_user.is_superuser or not self.instance.pk:
+            return selected
+        field = self.fields[field_name]
+        unassignable = getattr(self.instance, field_name).exclude(pk__in=field.queryset.values("pk"))
+        return field.queryset.model._default_manager.filter(
+            Q(pk__in=[obj.pk for obj in selected]) | Q(pk__in=unassignable.values("pk"))
+        )
+
+    def clean_user_permissions(self):
+        return self._keep_unassignable("user_permissions")
+
+    def clean_groups(self):
+        return self._keep_unassignable("groups")
 
 
 class PageUserGroupForm(GenericCmsPermissionForm):

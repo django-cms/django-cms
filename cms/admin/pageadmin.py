@@ -63,7 +63,7 @@ from cms.models import (
     PageUrl,
     Placeholder,
 )
-from cms.models.pagemodel import AdminCacheDict
+from cms.models.pagemodel import AdminCacheDict, _lock_homepage_site
 from cms.operations.helpers import (
     send_post_page_operation,
     send_pre_page_operation,
@@ -346,6 +346,13 @@ class PageAdmin(PageDeleteMessageMixin, admin.ModelAdmin):
         if page is None:
             raise self._get_404_exception(object_id)
 
+        _lock_homepage_site(page.site_id)
+        # Another homepage selection may have committed while we waited.
+        try:
+            page.refresh_from_db()
+        except self.model.DoesNotExist:
+            raise self._get_404_exception(object_id)
+
         if not self.has_change_permission(request, page):
             raise PermissionDenied("You do not have permission to set 'home'.")
 
@@ -624,10 +631,14 @@ class PageAdmin(PageDeleteMessageMixin, admin.ModelAdmin):
         if not self.has_view_permission(request, obj=page):
             raise PermissionDenied("No permission for page permissions view")
 
-        site = get_site_from_request(request)
+        # The permissions shown are those that apply to the page, hence the page's
+        # own site counts - not the site of the request, which the user may have
+        # no rights on.
+        site = page.site
         PermissionRow = namedtuple("Permission", ["is_global", "can_change", "permission"])
 
-        global_permissions = GlobalPagePermission.objects.filter(sites__in=[site.pk])
+        # A global permission without sites applies to all sites
+        global_permissions = GlobalPagePermission.objects.filter(Q(sites=site) | Q(sites__isnull=True))
         can_change_global_permissions = permissions.user_can_change_global_permissions(user, site)
 
         for permission in global_permissions.iterator():

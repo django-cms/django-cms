@@ -63,6 +63,8 @@ django-cms caches pages on a per-language basis. Each page version in a differen
 * Site ID and language
 * Page path hash
 * Timezone (if USE_TZ is enabled)
+* The request's values for the headers plugins on the page declare through
+  ``get_vary_cache_on()``
 
 The system handles language fallbacks automatically - if a page doesn't exist in the requested language, the fallback language version is cached and served instead.
 

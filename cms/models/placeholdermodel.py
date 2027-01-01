@@ -201,7 +201,16 @@ class Placeholder(models.Model):
     def _get_source_remote_field(self):
         if self.object_id is None:
             return
-        return next(f for f in self.source._meta.get_fields() if f.related_model == Placeholder)
+        # Only fields that carry checks qualify: a source may have other
+        # relations to placeholders, such as a plugin's own ``placeholder``
+        # foreign key on a placeholder reference.
+        return next(
+            (
+                f for f in self.source._meta.get_fields()
+                if f.related_model == Placeholder and hasattr(f, "run_checks")
+            ),
+            None,
+        )
 
     def check_source(self, user):
         remote_field = self._get_source_remote_field()

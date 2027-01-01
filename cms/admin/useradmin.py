@@ -48,6 +48,7 @@ class GenericCmsPermissionAdmin:
     def get_form(self, request, obj=None, **kwargs):
         form_class = super().get_form(request, obj, **kwargs)
         form_class._current_user = request.user
+        form_class._current_site = Site.objects.get_current(request)
         return form_class
 
     def get_queryset(self, request):
@@ -145,18 +146,20 @@ class PageUserGroupAdmin(GenericCmsPermissionAdmin, admin.ModelAdmin):
         to Page and User model and render fieldset depending on them.
         """
         fieldsets = deepcopy(self.fieldsets)
+        # The "User & Group permissions" checkboxes stand for the permissions
+        # of both models: they are only offered to users holding both.
         perm_models = (
-            (Page, gettext('Page permissions')),
-            (PageUser, gettext('User & Group permissions')),
-            (PagePermission, gettext('Page permissions management')),
+            ((Page,), gettext('Page permissions')),
+            ((PageUser, PageUserGroup), gettext('User & Group permissions')),
+            ((PagePermission,), gettext('Page permissions management')),
         )
         for i, perm_model in enumerate(perm_models):
             fields = []
-            model, title = perm_model
-            name = model.__name__.lower()
+            models, title = perm_model
+            name = models[0].__name__.lower()
             for key in ('add', 'change', 'delete'):
-                perm_code = get_model_permission_codename(model, action=key)
-                if request.user.has_perm(perm_code):
+                perm_codes = [get_model_permission_codename(model, action=key) for model in models]
+                if request.user.has_perms(perm_codes):
                     fields.append(f'can_{key}_{name}')
             if fields:
                 fieldsets.insert(2 + i, (title, {'fields': (fields,)}))

@@ -508,6 +508,73 @@ class CacheTestCase(CMSTestCase):
             self.assertContains(response_fr, "$$$FR$$$")
             self.assertNotContains(response_fr, "$$$US$$$")
 
+    def _page_cache_only_settings(self):
+        # Ensure that we're testing the CMS page cache, not Django's MW cache.
+        exclude = [
+            "django.middleware.cache.UpdateCacheMiddleware",
+            "django.middleware.cache.FetchFromCacheMiddleware",
+        ]
+        return self.settings(MIDDLEWARE=[mw for mw in settings.MIDDLEWARE if mw not in exclude])
+
+    def test_page_cache_varies_on_vary_headers_of_cached_placeholder(self):
+        """A placeholder served from the placeholder cache must still
+        contribute its plugins' vary headers to the page cache.
+
+        The same page requested under another URL (e.g., with a query string)
+        misses the page cache but hits the placeholder cache. The page stored
+        for that URL must not lose the vary headers, or it is served to every
+        subsequent visitor regardless of their header values.
+        """
+        try:
+            plugin_pool.register_plugin(VaryCacheOnPlugin)
+        except PluginAlreadyRegistered:
+            pass
+        self.addCleanup(plugin_pool.unregister_plugin, VaryCacheOnPlugin)
+
+        with self._page_cache_only_settings():
+            page = create_page("vary page", "nav_playground.html", "en")
+            placeholder = page.get_placeholders("en").filter(slot="body")[0]
+            add_plugin(placeholder, "VaryCacheOnPlugin", "en")
+            url = page.get_absolute_url()
+
+            # Fills the placeholder cache (and the page cache for this URL).
+            response = self.client.get(url + "?utm=mail", headers={"country-code": "US"})
+            self.assertContains(response, "$$$US$$$")
+            self.assertIn("country-code", response["Vary"])
+
+            # Another URL: the page is built again, now from the cached placeholder.
+            response = self.client.get(url, headers={"country-code": "US"})
+            self.assertContains(response, "$$$US$$$")
+            self.assertIn("country-code", response["Vary"])
+
+            # A visitor with another header value must not get that variant.
+            response = self.client.get(url, headers={"country-code": "FR"})
+            self.assertContains(response, "$$$FR$$$")
+            self.assertNotContains(response, "$$$US$$$")
+            self.assertIn("country-code", response["Vary"])
+
+    def test_page_cache_expiration_respects_cached_placeholder(self):
+        """A placeholder served from the placeholder cache must still limit
+        the lifetime of the page in the page cache."""
+        try:
+            plugin_pool.register_plugin(TTLCacheExpirationPlugin)
+        except PluginAlreadyRegistered:
+            pass
+        self.addCleanup(plugin_pool.unregister_plugin, TTLCacheExpirationPlugin)
+
+        with self._page_cache_only_settings():
+            page = create_page("ttl page", "nav_playground.html", "en")
+            placeholder = page.get_placeholders("en").filter(slot="body")[0]
+            add_plugin(placeholder, "TTLCacheExpirationPlugin", "en")
+            url = page.get_absolute_url()
+
+            response = self.client.get(url + "?utm=mail")
+            self.assertIn("max-age=50", response["Cache-Control"])
+
+            # Built from the cached placeholder: still only valid for 50 seconds.
+            response = self.client.get(url)
+            self.assertIn("max-age=50", response["Cache-Control"])
+
     def test_no_page_cache_on_toolbar_edit(self):
         with self.settings(CMS_PAGE_CACHE=True):
             superuser = self.get_superuser()
@@ -1112,3 +1179,51 @@ class PageURLCacheTestCase(CMSTestCase):
         self.assertEqual(get_page_url_cache("my-page", "en", 1), "/en/my-page/")
         invalidate_cms_page_cache()
         self.assertIsNone(get_page_url_cache("my-page", "en", 1))
+
+
+class CacheVersionRaceTestCase(CMSTestCase):
+    """Writing cache entries must not undo a concurrent page cache invalidation."""
+
+    def setUp(self):
+        super().setUp()
+        from django.core.cache import cache
+
+        cache.clear()
+        self.addCleanup(cache.clear)
+
+    def _assert_keeps_invalidations(self, write):
+        from unittest.mock import patch
+
+        from django.core.cache import caches
+
+        from cms.cache import CMS_PAGE_CACHE_VERSION_KEY, _get_cache_version
+
+        initial = _get_cache_version()
+        backend = caches["default"]
+        cache_get = backend.get
+        invalidations = []
+        invalidating = []
+
+        def get_then_invalidate(key, *args, **kwargs):
+            value = cache_get(key, *args, **kwargs)
+            if key == CMS_PAGE_CACHE_VERSION_KEY and not invalidating:
+                # Another process invalidates the page cache right after this
+                # one read the version.
+                invalidating.append(True)
+                invalidate_cms_page_cache()
+                invalidating.clear()
+                invalidations.append(value)
+            return value
+
+        with patch.object(backend, "get", side_effect=get_then_invalidate):
+            write()
+
+        self.assertTrue(invalidations)
+        self.assertEqual(_get_cache_version(), initial + len(invalidations))
+
+    def test_set_xframe_cache_keeps_invalidation(self):
+        page = create_page("xframe", "nav_playground.html", "en")
+        self._assert_keeps_invalidations(lambda: set_xframe_cache(page, 1))
+
+    def test_set_page_url_cache_keeps_invalidation(self):
+        self._assert_keeps_invalidations(lambda: set_page_url_cache(1, "en", 1, "/en/page/"))

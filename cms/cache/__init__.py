@@ -34,6 +34,18 @@ def _set_cache_version(version):
     )
 
 
+def _touch_cache_version():
+    """
+    Extends the lifespan of the cache version without changing its value.
+
+    Unlike re-writing a version read earlier, this cannot undo an invalidation
+    which happened in between.
+    """
+    from django.core.cache import cache
+
+    cache.touch(CMS_PAGE_CACHE_VERSION_KEY, get_cms_setting('CACHE_DURATIONS')['content'])
+
+
 def invalidate_cms_page_cache():
     """
     Invalidates the CMS PAGE CACHE.
@@ -56,10 +68,15 @@ def invalidate_cms_page_cache():
     # necessary for their backend.
     #
     # To prevent writing cache entries that will live longer than our version
-    # key, we will always re-write the current version number into the cache
-    # just after we write any new cache entries, thus ensuring that the
-    # version number will always outlive any entries written against that
-    # version. This is a cheap operation.
+    # key, we will always extend the lifespan of the version key just after
+    # we write any new cache entries, thus ensuring that the version number
+    # will always outlive any entries written against that version. This is a
+    # cheap operation.
+    #
+    # A rendered page is stored under the version read when its request
+    # started (see cms.cache.page): a response rendered before an
+    # invalidation then ends up under the outdated version and is never
+    # served.
     #
     # If there are no new cache writes before the version key expires, its
     # perfectly OK, since any previous entries cached against that version

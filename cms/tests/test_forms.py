@@ -1,6 +1,7 @@
 from html import unescape
 
 from django.contrib.auth import get_user_model
+from django.contrib.auth.models import Permission
 from django.contrib.sites.models import Site
 from django.core.cache import cache
 from django.core.exceptions import ValidationError
@@ -25,7 +26,7 @@ from cms.forms.utils import (
     update_site_and_page_choices,
 )
 from cms.forms.widgets import ApplicationConfigSelect
-from cms.models import ACCESS_PAGE, ACCESS_PAGE_AND_CHILDREN, Page, PageContent
+from cms.models import ACCESS_PAGE, ACCESS_PAGE_AND_CHILDREN, Page, PageContent, PageUserGroup
 from cms.test_utils.testcases import (
     URL_CMS_PAGE_ADVANCED_CHANGE,
     URL_CMS_PAGE_PERMISSIONS,
@@ -632,6 +633,78 @@ class PermissionFormTestCase(CMSTestCase):
         self.assertNotIn("add_pagepermission", granted)
         self.assertNotIn("change_pageuser", granted)
 
+    def test_page_user_group_form_requires_group_permission_for_shared_field(self):
+        """The ``can_*_pageuser`` checkboxes write the permission for both
+        ``PageUser`` and ``PageUserGroup``. A manager holding only the
+        ``PageUser`` one must neither grant nor revoke the other."""
+        manager = self._create_user(
+            "manager", is_staff=True, permissions=["change_pageusergroup", "add_pageuser", "delete_pageuser"]
+        )
+        self.assertFalse(manager.has_perm("cms.add_pageusergroup"))
+
+        # Granting: the shared checkboxes are dropped.
+        group = PageUserGroup.objects.create(name="subordinates", created_by=manager)
+        data = {"name": "subordinates", "can_add_pageuser": True, "can_delete_pageuser": True}
+        form = PageUserGroupForm(data=data, files=None, instance=group)
+        form._current_user = manager
+        self.assertTrue(form.is_valid(), form.errors)
+        form.save()
+        self.assertEqual(get_permission_accessor(group).count(), 0)
+
+        # Revoking: existing permissions the manager may not manage stay.
+        add_group = Permission.objects.get(codename="add_pageusergroup", content_type__app_label="cms")
+        add_user = Permission.objects.get(codename="add_pageuser", content_type__app_label="cms")
+        get_permission_accessor(group).add(add_group, add_user)
+        form = PageUserGroupForm(data={"name": "subordinates"}, files=None, instance=group)
+        form._current_user = manager
+        self.assertTrue(form.is_valid(), form.errors)
+        form.save()
+        granted = set(get_permission_accessor(group).values_list("codename", flat=True))
+        self.assertEqual(granted, {"add_pageusergroup", "add_pageuser"})
+
+    def test_page_user_group_form_grants_shared_field_with_both_permissions(self):
+        manager = self._create_user(
+            "manager", is_staff=True, permissions=["change_pageusergroup", "add_pageuser", "add_pageusergroup"]
+        )
+        group = PageUserGroup.objects.create(name="subordinates", created_by=manager)
+        data = {"name": "subordinates", "can_add_pageuser": True, "can_delete_pageuser": True}
+        form = PageUserGroupForm(data=data, files=None, instance=group)
+        form._current_user = manager
+        self.assertTrue(form.is_valid(), form.errors)
+        form.save()
+        granted = set(get_permission_accessor(group).values_list("codename", flat=True))
+        self.assertEqual(granted, {"add_pageusergroup", "add_pageuser"})
+
+    def test_page_user_group_form_initial_needs_both_permissions(self):
+        """The shared checkbox is only pre-checked if the group holds the
+        permission for both models."""
+        group = PageUserGroup.objects.create(name="half")
+        add_user = Permission.objects.get(codename="add_pageuser", content_type__app_label="cms")
+        add_group = Permission.objects.get(codename="add_pageusergroup", content_type__app_label="cms")
+        get_permission_accessor(group).add(add_user)
+        self.assertFalse(PageUserGroupForm(instance=group).initial["can_add_pageuser"])
+        get_permission_accessor(group).add(add_group)
+        self.assertTrue(PageUserGroupForm(instance=group).initial["can_add_pageuser"])
+
+    def test_page_user_group_admin_offers_shared_field_with_both_permissions_only(self):
+        from django.contrib import admin
+        from django.test import RequestFactory
+
+        model_admin = admin.site._registry[PageUserGroup]
+        request = RequestFactory().get("/")
+
+        def offered(user):
+            request.user = user
+            return [
+                field for _, options in model_admin.get_fieldsets(request) for row in options["fields"]
+                for field in (row if isinstance(row, (list, tuple)) else [row])
+            ]
+
+        only_user = self._create_user("only_user", is_staff=True, permissions=["add_pageuser"])
+        both = self._create_user("both", is_staff=True, permissions=["add_pageuser", "add_pageusergroup"])
+        self.assertNotIn("can_add_pageuser", offered(only_user))
+        self.assertIn("can_add_pageuser", offered(both))
+
     def test_page_user_group_form_superuser_can_grant_anything(self):
         """A superuser holds every permission, so nothing is dropped."""
         superuser = self.get_superuser()
@@ -648,6 +721,88 @@ class PermissionFormTestCase(CMSTestCase):
         granted = set(get_permission_accessor(group).values_list("codename", flat=True))
         self.assertIn("change_page", granted)
         self.assertIn("change_pagepermission", granted)
+
+
+class PageUserChangeFormSecurityTestCase(CMSTestCase):
+    """A page-user manager may only hand out what they hold themselves."""
+
+    def setUp(self):
+        from django.contrib.auth.models import Group, Permission
+        from django.contrib.contenttypes.models import ContentType
+
+        # Two apps with a model of the same name both own ``change_report``.
+        self.held = Permission.objects.create(
+            codename="change_report",
+            name="Can change report",
+            content_type=ContentType.objects.create(app_label="appa", model="report"),
+        )
+        self.not_held = Permission.objects.create(
+            codename="change_report",
+            name="Can change report",
+            content_type=ContentType.objects.create(app_label="appb", model="report"),
+        )
+        self.manager = self._create_user("manager", is_staff=True, permissions=["change_page"])
+        self.manager.user_permissions.add(self.held)
+        self.manager_group = Group.objects.create(name="manager group")
+        self.other_group = Group.objects.create(name="other group")
+        self.manager.groups.add(self.manager_group)
+        self.manager = get_user_model().objects.get(pk=self.manager.pk)  # Drop the permission cache
+        self.page_user = self.get_staff_page_user()
+
+    def _get_form(self, user, **extra):
+        from django.forms.models import model_to_dict
+
+        from cms.admin.forms import PageUserChangeForm
+
+        form_cls = type("TestPageUserChangeForm", (PageUserChangeForm,), {"_current_user": user})
+        data = {
+            key: value
+            for key, value in model_to_dict(self.page_user).items()
+            if value is not None and key not in ("user_permissions", "groups")
+        }
+        data.update(user_permissions=[], groups=[])
+        data.update(extra)
+        return form_cls(data=data, files=None, instance=self.page_user)
+
+    def test_permission_choices_respect_app_label(self):
+        self.assertTrue(self.manager.has_perm("appa.change_report"))
+        self.assertFalse(self.manager.has_perm("appb.change_report"))
+
+        choices = self._get_form(self.manager).fields["user_permissions"].queryset
+        self.assertIn(self.held, choices)
+        self.assertNotIn(self.not_held, choices)
+
+    def test_manager_cannot_grant_same_codename_of_other_app(self):
+        form = self._get_form(self.manager, user_permissions=[self.held.pk, self.not_held.pk])
+        self.assertFalse(form.is_valid())
+        self.assertIn("user_permissions", form.errors)
+
+        form = self._get_form(self.manager, user_permissions=[self.held.pk])
+        self.assertTrue(form.is_valid(), form.errors)
+        form.save()
+        self.assertEqual(list(self.page_user.user_permissions.all()), [self.held])
+
+    def test_manager_keeps_permissions_and_groups_they_cannot_assign(self):
+        self.page_user.user_permissions.add(self.held, self.not_held)
+        self.page_user.groups.add(self.manager_group, self.other_group)
+
+        # The manager deselects everything they are offered.
+        form = self._get_form(self.manager)
+        self.assertTrue(form.is_valid(), form.errors)
+        form.save()
+
+        self.assertEqual(list(self.page_user.user_permissions.all()), [self.not_held])
+        self.assertEqual(list(self.page_user.groups.all()), [self.other_group])
+
+    def test_superuser_can_grant_and_revoke_anything(self):
+        self.page_user.groups.add(self.other_group)
+
+        form = self._get_form(self.get_superuser(), user_permissions=[self.not_held.pk])
+        self.assertTrue(form.is_valid(), form.errors)
+        form.save()
+
+        self.assertEqual(list(self.page_user.user_permissions.all()), [self.not_held])
+        self.assertEqual(list(self.page_user.groups.all()), [])
 
 
 class DuplicatePageFormSecurityTestCase(CMSTestCase):
