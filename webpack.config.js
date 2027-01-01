@@ -188,7 +188,7 @@ module.exports = function(opts) {
         plugins: [],
         resolve: {
             alias: {
-                jquery: PROJECT_PATH.js + '/libs/jquery.min.js',
+                jquery: PROJECT_PATH.js + '/modules/bundled-jquery.js',
                 jstree: PROJECT_PATH.js + '/libs/jstree/jstree.min.js',
             },
             fallback: {
